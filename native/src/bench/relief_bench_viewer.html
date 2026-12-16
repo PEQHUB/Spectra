@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Relief bench</title>
+<!-- relief_bench writes this page next to its pictures as viewer.html, with
+     its summary.json in place of the SUMMARY marker below. -->
+<style>
+:root {
+  --bg: #0f1012; --panel: #17191c; --line: #2a2d32; --text: #e6e6e6; --muted: #9aa0a6;
+  --accent: #6cb6ff; --good: #7ee787; --warn: #f2cc60; --bad: #ff7b72;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+header { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; z-index: 2; }
+header h1 { font-size: 15px; margin: 0 8px 0 0; font-weight: 600; }
+.group { display: flex; gap: 6px; align-items: center; }
+.group > span { color: var(--muted); font-size: 12px; margin-right: 2px; }
+button, select { background: #22252a; color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; font: inherit; cursor: pointer; }
+button.on { background: #1d3550; border-color: var(--accent); color: #fff; }
+select { padding: 5px 6px; min-width: 150px; }
+.group { flex-shrink: 0; }
+main { padding: 12px 16px 40px; max-width: 1920px; margin: 0 auto; }
+#stage { position: relative; width: 100%; aspect-ratio: 16 / 9; overflow: hidden; background: #000; border-radius: 8px; cursor: crosshair; user-select: none; }
+#zoom { position: absolute; inset: 0; transform-origin: 0 0; }
+#zoom img { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+#zoom.pixels img { image-rendering: pixelated; }
+#right { clip-path: inset(0 0 0 50%); }
+#handle { position: absolute; top: 0; bottom: 0; width: 2px; background: rgba(255,255,255,.85); box-shadow: 0 0 0 1px rgba(0,0,0,.5); pointer-events: none; }
+.tag { position: absolute; top: 10px; padding: 3px 8px; border-radius: 5px; background: rgba(0,0,0,.65); font-size: 12px; pointer-events: none; }
+#tagL { left: 10px; } #tagR { right: 10px; }
+#legend { display: none; align-items: center; gap: 8px; margin-top: 8px; color: var(--muted); font-size: 12px; }
+#legend .bar { width: 320px; height: 10px; border-radius: 3px; background: linear-gradient(90deg, #30123b, #4662d7, #36aaf9, #1ae4b6, #72fe5e, #c8ef34, #faba39, #f66b19, #ca2a04, #7a0403); }
+.hint { color: var(--muted); font-size: 12px; margin: 8px 0 0; }
+table { width: 100%; border-collapse: collapse; margin-top: 16px; font-variant-numeric: tabular-nums; }
+th, td { padding: 6px 10px; text-align: right; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th { color: var(--muted); font-weight: 500; font-size: 12px; }
+th:first-child, td:first-child { text-align: left; }
+tr.sel td { background: #1a2433; }
+tr { cursor: pointer; }
+.ok { color: var(--good); } .near { color: var(--warn); } .over { color: var(--bad); }
+.meta { color: var(--muted); font-size: 12px; margin-top: 14px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Relief bench</h1>
+  <div class="group" id="poses"><span>Pose</span></div>
+  <div class="group"><span>Left</span><select id="left"></select></div>
+  <div class="group"><span>Right</span><select id="right"></select></div>
+  <div class="group" id="views"><span>Show</span></div>
+  <div class="group" id="modes"><span>Compare</span></div>
+</header>
+<main>
+  <div id="stage">
+    <div id="zoom"><img id="leftImg" alt=""><img id="right" alt=""></div>
+    <div id="handle"></div>
+    <div class="tag" id="tagL"></div><div class="tag" id="tagR"></div>
+  </div>
+  <div id="legend"><span id="lo"></span><div class="bar"></div><span id="hi"></span></div>
+  <p class="hint">Move over the picture to wipe, or press Space to flip between Left and Right. Scroll to zoom (texels stay square), double-click to reset. Keys: 1-4 pose, Q/W left, O/P right, V view.</p>
+  <table><thead><tr>
+    <th>variant</th><th>frame ms</th><th>over flat</th><th>primary</th><th>shadow</th><th>bounce</th>
+    <th>steps/px</th><th>marches/px</th><th>carved faces</th><th>BLAS change</th><th>rebuild</th>
+  </tr></thead><tbody id="rows"></tbody></table>
+  <p class="meta" id="meta"></p>
+</main>
+<script>
+const SUMMARY = /*SUMMARY*/null;
+const BUDGET_MS = 0.6;  // over High: 84 fps to 80 at 1080p internal
+const views = [["picture", ""], ["cost", "-cost"], ["steps", "-steps"]];
+const modes = ["wipe", "flip"];
+const state = { pose: 0, left: 0, right: 2, view: 0, mode: 0, split: 0.5, flipped: false, scale: 1, x: 0, y: 0 };
+const $ = id => document.getElementById(id);
+const poses = SUMMARY ? SUMMARY.poses : [];
+const variants = poses.length ? poses[0].variants.map(v => v.name) : [];
+
+function file(pose, variant, view) {
+  // flat has no steps picture: it marches nothing.
+  const suffix = views[view][1];
+  if (suffix === "-steps" && variant === "flat") return "";
+  return `${pose}-${variant}${suffix}.jpg`;
+}
+function ms(v, plus) { return (plus && v >= 0 ? "+" : "") + v.toFixed(3); }
+function grade(over) { return over <= BUDGET_MS ? "ok" : over <= BUDGET_MS * 1.5 ? "near" : "over"; }
+
+function buttons(id, labels, key) {
+  const box = $(id);
+  labels.forEach((label, i) => {
+    const b = document.createElement("button");
+    b.textContent = label;
+    b.onclick = () => { state[key] = i; render(); };
+    box.appendChild(b);
+  });
+}
+
+function render() {
+  const pose = poses[state.pose];
+  [...$("poses").querySelectorAll("button")].forEach((b, i) => b.classList.toggle("on", i === state.pose));
+  [...$("views").querySelectorAll("button")].forEach((b, i) => b.classList.toggle("on", i === state.view));
+  [...$("modes").querySelectorAll("button")].forEach((b, i) => b.classList.toggle("on", i === state.mode));
+  $("left").value = state.left;
+  $("right").value = state.right;
+  const l = variants[state.left], r = variants[state.right];
+  const lf = file(pose.name, l, state.view), rf = file(pose.name, r, state.view);
+  $("leftImg").src = lf || file(pose.name, l, 0);
+  $("right").src = rf || file(pose.name, r, 0);
+  const wipe = state.mode === 0;
+  $("right").style.clipPath = wipe ? `inset(0 0 0 ${state.split * 100}%)` : (state.flipped ? "none" : "inset(0 0 0 100%)");
+  $("handle").style.display = wipe ? "block" : "none";
+  $("handle").style.left = `calc(${state.split * 100}% - 1px)`;
+  $("tagL").textContent = wipe ? l : (state.flipped ? r : l) + "  (Space flips)";
+  $("tagR").textContent = wipe ? r : "";
+  $("tagR").style.display = wipe ? "block" : "none";
+  $("zoom").style.transform = `translate(${state.x}px, ${state.y}px) scale(${state.scale})`;
+  $("zoom").classList.toggle("pixels", state.scale > 1.01);
+
+  const legend = $("legend");
+  legend.style.display = state.view === 0 ? "none" : "flex";
+  if (state.view === 1) {
+    $("lo").textContent = `${(2 ** pose.costScaleLog2[0] / 1000).toFixed(1)}k cycles`;
+    $("hi").textContent = `${(2 ** pose.costScaleLog2[1] / 1000).toFixed(0)}k cycles a pixel`;
+  } else if (state.view === 2) {
+    $("lo").textContent = "1 step";
+    $("hi").textContent = "1024 steps a pixel";
+  }
+
+  const rows = $("rows");
+  rows.innerHTML = "";
+  pose.variants.forEach((v, i) => {
+    const tr = document.createElement("tr");
+    tr.className = i === state.left || i === state.right ? "sel" : "";
+    const flat = i === 0;
+    tr.innerHTML = `<td>${v.name}</td><td>${v.medianMs.toFixed(3)}</td>` +
+      `<td class="${flat ? "" : grade(v.overFlatMs)}">${flat ? "" : ms(v.overFlatMs, true)}</td>` +
+      `<td>${flat ? "" : ms(v.overFlatPrimaryMs, true)}</td><td>${flat ? "" : ms(v.overFlatShadowMs, true)}</td>` +
+      `<td>${flat ? "" : ms(v.overFlatBounceMs, true)}</td>` +
+      `<td>${flat ? "" : v.meanStepsPerPixel.toFixed(1)}</td><td>${flat ? "" : v.meanCallsPerPixel.toFixed(2)}</td>` +
+      `<td>${flat ? "" : v.carvedFaces.toLocaleString()}</td>` +
+      `<td>${flat ? "" : (v.extraBlasMB >= 0 ? "+" : "") + v.extraBlasMB.toFixed(1) + " MB"}</td>` +
+      `<td>${flat ? "" : v.rebuildGpuMs.toFixed(2) + " ms"}</td>`;
+    tr.onclick = () => { state.right = i; render(); };
+    rows.appendChild(tr);
+  });
+  $("meta").textContent = `${SUMMARY.gpu}, driver ${SUMMARY.driver}, ${SUMMARY.resolution.join("x")}; ` +
+    `${SUMMARY.faces.toLocaleString()} faces in ${SUMMARY.sections.toLocaleString()} sections. Camera (${pose.camera.map(c => c.toFixed(1)).join(", ")}), ` +
+    `yaw ${pose.yaw}, pitch ${pose.pitch}. Frame ms: median of the whole path (primary ray, its sun shadow, a cosine bounce and its shadow); ` +
+    `primary, shadow and bounce split what carving adds over flat. Green: within ${BUDGET_MS} ms.`;
+}
+
+if (!SUMMARY) {
+  document.body.textContent = "No summary: open the viewer.html relief_bench wrote.";
+} else {
+  buttons("poses", poses.map(p => p.name), "pose");
+  buttons("views", views.map(v => v[0]), "view");
+  buttons("modes", modes, "mode");
+  for (const id of ["left", "right"]) {
+    const sel = $(id);
+    variants.forEach((name, i) => sel.add(new Option(name, i)));
+    sel.onchange = () => { state[id] = Number(sel.value); render(); };
+  }
+  const stage = $("stage");
+  stage.addEventListener("mousemove", e => {
+    if (state.mode !== 0) return;
+    const r = stage.getBoundingClientRect();
+    // The split in picture space, so it stays under the cursor when zoomed.
+    state.split = Math.min(1, Math.max(0, ((e.clientX - r.left - state.x) / state.scale) / r.width));
+    render();
+  });
+  stage.addEventListener("wheel", e => {
+    e.preventDefault();
+    const r = stage.getBoundingClientRect();
+    const cx = e.clientX - r.left, cy = e.clientY - r.top;
+    const next = Math.min(32, Math.max(1, state.scale * (e.deltaY < 0 ? 1.25 : 0.8)));
+    state.x = cx - (cx - state.x) * next / state.scale;
+    state.y = cy - (cy - state.y) * next / state.scale;
+    state.scale = next;
+    if (next === 1) { state.x = 0; state.y = 0; }
+    render();
+  }, { passive: false });
+  stage.addEventListener("dblclick", () => { state.scale = 1; state.x = 0; state.y = 0; render(); });
+  let drag = null;
+  stage.addEventListener("mousedown", e => { if (state.scale > 1) drag = { x: e.clientX - state.x, y: e.clientY - state.y }; });
+  window.addEventListener("mouseup", () => { drag = null; });
+  window.addEventListener("mousemove", e => { if (drag) { state.x = e.clientX - drag.x; state.y = e.clientY - drag.y; render(); } });
+  window.addEventListener("keydown", e => {
+    const k = e.key.toLowerCase();
+    const n = variants.length;
+    if (k >= "1" && k <= String(poses.length)) state.pose = Number(k) - 1;
+    else if (k === "q") state.left = (state.left + n - 1) % n;
+    else if (k === "w") state.left = (state.left + 1) % n;
+    else if (k === "o") state.right = (state.right + n - 1) % n;
+    else if (k === "p") state.right = (state.right + 1) % n;
+    else if (k === "v") state.view = (state.view + 1) % views.length;
+    else if (k === " ") { e.preventDefault(); state.mode = 1; state.flipped = !state.flipped; }
+    else return;
+    render();
+  });
+  render();
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,36 @@
+#version 460
+
+// DLSS Frame Generation's depth and motion for one host ring image
+// (present/streamline.h), at the render extent. Streamline
+// ProgrammingGuideDLSS_G.md §5.1 asks for the depth the motion vectors were
+// made with, as hardware depth with sl::Constants describing it; the frame
+// keeps them while Minecraft composites it, after the trace reuses its own.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 2, r32f) uniform readonly image2D linearDepth;
+layout(set = 0, binding = 4, rg32f) uniform readonly image2D motionVectors;
+layout(set = 0, binding = 5, r32f) uniform writeonly image2D frameGenerationDepth;
+layout(set = 0, binding = 6, rg16f) uniform writeonly image2D frameGenerationMotion;
+
+layout(push_constant) uniform FrameGenerationPush {
+    uvec2 extent;
+    float nearPlane;
+} pc;
+
+void main() {
+    const uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(pixel, pc.extent))) {
+        return;
+    }
+    // The raygen's pinhole (renderer_runtime.cpp rr_view_to_clip): clip
+    // z = depth - near and w = depth, so the stored depth is 1 - near / depth,
+    // 0 at the near plane and 1 at infinity (Constants::depthInverted false).
+    // The sky's 65504 lands within 1e-6 of 1.
+    const float depth = imageLoad(linearDepth, ivec2(pixel)).x;
+    const float hardware = depth > pc.nearPlane ? 1.0 - pc.nearPlane / depth : 0.0;
+    imageStore(frameGenerationDepth, ivec2(pixel), vec4(hardware, 0.0, 0.0, 0.0));
+    // Render pixels, current + motion = previous (world_rt.rgen); the
+    // constants' mvecScale normalises them.
+    imageStore(frameGenerationMotion, ivec2(pixel), vec4(imageLoad(motionVectors, ivec2(pixel)).xy, 0.0, 0.0));
+}

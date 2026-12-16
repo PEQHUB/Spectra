@@ -1,0 +1,57 @@
+// The Prague sky's tables for one frame (frame/world_rt_sky_tables.h): for
+// each configuration block the frame's sun or moon sky reads, at every pair
+// of a sun break and a zenith break, each channel's rank-9 sum of the
+// block's sun and zenith functions there. The reference interpolates each
+// function between its breaks before the sum, which is the same as
+// interpolating these sums bilinearly, as shaders/world_rt_sky.glsl does.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer PragueValues {
+    float values[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer SkyTables {
+    float values[];
+};
+
+// SkyTablesPush in frame/world_rt_sky_tables.cpp.
+layout(push_constant) uniform SkyTablesPush {
+    // Device addresses of the dataset and of the tables.
+    uvec2 dataset;
+    uvec2 tables;
+    // Table t's block: its offset (floats) in the dataset.
+    uvec4 blocks[2];
+    // x: the sun breaks; y: the zenith breaks; z: where a block's zenith rows
+    // start; w: the tables to make, one bit each.
+    uvec4 shape;
+} pc;
+
+const uint kChannels = 10u;
+const uint kRank = 9u;
+const uint kRowFloats = 90u;  // kChannels * kRank
+
+void main() {
+    const uint perTable = pc.shape.x * pc.shape.y * kChannels;
+    const uint entry = gl_GlobalInvocationID.x;
+    const uint table = gl_GlobalInvocationID.y;
+    if (entry >= perTable || (pc.shape.w & (1u << table)) == 0u) {
+        return;
+    }
+    // The entry is (sun break * zenith breaks + zenith break) * kChannels + channel.
+    const uint channel = entry % kChannels;
+    const uint zenith = (entry / kChannels) % pc.shape.y;
+    const uint sun = entry / (kChannels * pc.shape.y);
+    const uint block = pc.blocks[table >> 2u][table & 3u];
+    PragueValues data = PragueValues(pc.dataset);
+    const uint sunRow = block + sun * kRowFloats + channel * kRank;
+    const uint zenithRow = block + pc.shape.z + zenith * kRowFloats + channel * kRank;
+    float sum = 0.0;
+    for (uint term = 0u; term < kRank; ++term) {
+        sum += data.values[sunRow + term] * data.values[zenithRow + term];
+    }
+    SkyTables(pc.tables).values[table * perTable + entry] = sum;
+}

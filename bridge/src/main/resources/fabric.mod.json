@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "renderer_status_bridge",
+  "version": "${version}",
+  "name": "Renderer Status Bridge",
+  "description": "Loopback diagnostics for the native renderer.",
+  "authors": [
+    "Renderer Contributors"
+  ],
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "renderer.bridge.StatusBridgeMod"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=${loader_version}",
+    "minecraft": "${minecraft_dependency_version}"
+  }
+}

@@ -1,0 +1,73 @@
+plugins {
+    id "net.fabricmc.fabric-loom" version "${loom_version}" apply false
+}
+
+// The Fabric API modules the mod uses and the ones they depend on (key
+// mapping needs the screen API), nested in its jar (mod/build.gradle). The
+// build compiles and runs against these alone, not what their Maven files
+// list, as a player's game has them: with more, the dev client and the
+// compiler accept what a player's game lacks, such as a module a nested one
+// needs or a vanilla member that another module widens.
+ext.fabricApiModules = ["fabric-api-base", "fabric-lifecycle-events-v1", "fabric-key-mapping-api-v1",
+    "fabric-resource-loader-v1", "fabric-screen-api-v1"]
+
+subprojects {
+    apply plugin: "net.fabricmc.fabric-loom"
+    apply plugin: "maven-publish"
+
+    version = rootProject.mod_version
+    group = rootProject.maven_group
+
+    repositories {
+        def localDependencyRepo = rootProject.file(".tmp/gradle-local-maven")
+        if (localDependencyRepo.isDirectory()) {
+            maven {
+                name = "LocalGradleDependencyCache"
+                url = uri(localDependencyRepo)
+            }
+        }
+        maven {
+            name = "Fabric"
+            url = "https://maven.fabricmc.net/"
+        }
+        maven {
+            name = "Mojang"
+            url = "https://libraries.minecraft.net/"
+        }
+        mavenCentral()
+    }
+
+    dependencies {
+        minecraft "com.mojang:minecraft:${rootProject.minecraft_version}"
+        implementation "net.fabricmc:fabric-loader:${rootProject.loader_version}"
+        rootProject.fabricApiModules.each {
+            implementation(fabricApi.module(it, rootProject.fabric_version)) {
+                transitive = false
+            }
+        }
+    }
+
+    tasks.withType(JavaCompile).configureEach {
+        it.options.encoding = "UTF-8"
+        it.options.release.set(25)
+    }
+
+    java {
+        toolchain.languageVersion = JavaLanguageVersion.of(25)
+        withSourcesJar()
+    }
+
+    processResources {
+        inputs.property "version", project.version
+        inputs.property "minecraft_version", rootProject.minecraft_version
+        inputs.property "minecraft_dependency_version", rootProject.minecraft_dependency_version
+        inputs.property "loader_version", rootProject.loader_version
+        filteringCharset "UTF-8"
+        filesMatching("fabric.mod.json") {
+            expand "version": project.version,
+                    "minecraft_version": rootProject.minecraft_version,
+                    "minecraft_dependency_version": rootProject.minecraft_dependency_version,
+                    "loader_version": rootProject.loader_version
+        }
+    }
+}

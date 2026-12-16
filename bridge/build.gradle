@@ -1,0 +1,21 @@
+base {
+    archivesName = "status-bridge"
+}
+
+tasks.named("jar") {
+    archiveFileName.set("status-bridge-${project.version}-fabric-${rootProject.minecraft_version}.jar")
+}
+
+tasks.register("bridgeProtocolTest", JavaExec) {
+    dependsOn tasks.named("testClasses")
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass.set("renderer.bridge.BridgeJsonContractTestMain")
+}
+
+tasks.named("check") {
+    dependsOn tasks.named("bridgeProtocolTest")
+}
+
+tasks.named("test") {
+    failOnNoDiscoveredTests = false
+}

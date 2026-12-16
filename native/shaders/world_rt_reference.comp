@@ -1,0 +1,51 @@
+// The converged reference (GOAL.md G4 exit): the trace's radiance averaged
+// over the frames since the reference started, as a running mean, which the
+// present pass shows instead of Ray Reconstruction's output; and by turns,
+// a whole cycle of the jitter's phases each, two independent running means of
+// its luminance, whose difference measures how far the mean still is from
+// converged. Taking frames by turns would give each half its own subpixel
+// phases, whose difference at an edge never converges; a whole cycle gives
+// both every phase alike. frame/world_rt_reference.cpp binds and dispatches
+// it.
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba32f) uniform readonly image2D radiance;
+layout(set = 0, binding = 1, rgba32f) uniform image2D mean;
+layout(set = 0, binding = 2, r32f) uniform image2D evenHalf;
+layout(set = 0, binding = 3, r32f) uniform image2D oddHalf;
+
+// MeanPush in frame/world_rt_reference.cpp.
+layout(push_constant) uniform ReferencePush {
+    uvec2 size;
+    // The frames already in the mean; 0 starts it afresh.
+    uint frames;
+    // The jitter's phases (1 without jitter): the frames a half takes in turn.
+    uint cycle;
+} pc;
+
+// Rec. 709's luminance weights, as native/src/material/cie_colour.cpp has them.
+const vec3 kLuminance = vec3(0.2126, 0.7152, 0.0722);
+
+void main() {
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(uvec2(pixel), pc.size))) {
+        return;
+    }
+    const vec4 traced = imageLoad(radiance, pixel);
+    const vec4 previous = pc.frames == 0u ? traced : imageLoad(mean, pixel);
+    imageStore(mean, pixel, previous + (traced - previous) / float(pc.frames + 1u));
+    // The cycle this frame is in, and the frames already in its half.
+    const uint cycle = max(pc.cycle, 1u);
+    const uint turn = pc.frames / cycle;
+    const uint inHalf = (turn >> 1u) * cycle + pc.frames % cycle;
+    const float luminance = dot(traced.rgb, kLuminance);
+    if ((turn & 1u) == 0u) {
+        const float before = inHalf == 0u ? luminance : imageLoad(evenHalf, pixel).r;
+        imageStore(evenHalf, pixel, vec4(before + (luminance - before) / float(inHalf + 1u)));
+    } else {
+        const float before = inHalf == 0u ? luminance : imageLoad(oddHalf, pixel).r;
+        imageStore(oddHalf, pixel, vec4(before + (luminance - before) / float(inHalf + 1u)));
+    }
+}

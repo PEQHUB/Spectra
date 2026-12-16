@@ -1,0 +1,84 @@
+// The camera's clouds at High cloud quality (world_rt.rgen, OVERLAY): one
+// pixel of each 2 x 2 block, each of the four in turn, marched out to where
+// its ray first met the scene, its light and what it lets through in
+// cloudSamples, where its clouds begin and how far its ray reached in
+// cloudSampleDepths. The march reads no scene, only the clouds' volumes and
+// the pixel's first hit, so it runs as a compute pass of its own, apart from
+// the overlay raygen's registers: beside SHaRC's training, from the first
+// hits RTXPT's build leaves (rtxpt/rtxpt_frame.cpp, record), before the
+// overlay launch that lays the samples (frame/world_rt_frame_graph.cpp,
+// record_overlay).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#define CLOUD_MARCH 1
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#include "world_rt_sky.glsl"
+
+// The trace's descriptor set (frame/world_rt_pipeline_cache.cpp): the
+// clouds' noise, sun shadow, sky's map, far shadow, the heights the map's
+// clouds hide the sky at and the cloud map; the view's samples.
+layout(set = 0, binding = 16) uniform sampler3D cloudNoise;
+layout(set = 0, binding = 17) uniform sampler3D cloudShadow;
+layout(set = 0, binding = 20) uniform sampler2D cloudEnvironment;
+layout(set = 0, binding = 22) uniform sampler2D cloudFarShadow;
+layout(set = 0, binding = 24) uniform sampler2D cloudEnvironmentHeight;
+layout(set = 0, binding = 26) uniform sampler2D cloudMap;
+layout(set = 0, binding = 28, rgba16f) uniform writeonly image2D cloudSamples;
+layout(set = 0, binding = 29, rg16f) uniform writeonly image2D cloudSampleDepths;
+layout(set = 0, binding = 34) uniform sampler2D cloudHighNoise;
+// RTXPT's denoising layers' header (frame/world_rt_frame_graph.h,
+// kWorldRtCloudMarchFirstHitsBinding), whose layer 3 holds each pixel's
+// first hit as the build leaves it: the length's bits, the dominant layer's
+// index in the low two (DenoisingLayers.hlsli, LoadFirstHitRayLength).
+layout(set = 1, binding = 0, r32ui) uniform readonly uimage2DArray firstHits;
+
+// The trace's push constants, WorldRtPushConstants in
+// src/frame/world_rt_frame_constants.h: the radiance cache's bytes after them
+// are the raygen's alone. info: the render's width and height, whether fog
+// covers the sky, the texture ticks.
+layout(push_constant) uniform WorldRtPushConstants {
+    vec4 minBounds;
+    vec4 maxBounds;
+    vec4 cameraOrigin;
+    vec4 cameraRight;
+    vec4 cameraUp;
+    vec4 cameraForward;
+    ivec4 info;
+} pc;
+
+// The depth of the sky (world_rt.rgen): FP16's largest finite value.
+const float kSkyDistance = 65504.0;
+
+#include "world_rt_random.glsl"
+#include "world_rt_clouds.glsl"
+#include "world_rt_camera_view.glsl"
+#include "world_rt_gpu_cost.glsl"
+
+void main() {
+#if RADSER2_GPU_COST
+    const uvec2 gpuCostStart = gpuCostClock();
+#endif
+    const uvec2 renderSize = uvec2(max(pc.info.xy, ivec2(1)));
+    const uvec2 block = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(block, (renderSize + 1u) / 2u))) {
+        return;
+    }
+    const uvec2 pixel = min(cloudViewPixel(block), renderSize - 1u);
+    // The first hit as RTXPT's guides leave it in the radiance's alpha for
+    // the overlay (shaders/rtxpt/minecraft_denoising_guides.hlsl): none (0)
+    // where fog covers the sky, else the hit's length, the sky's depth where
+    // the ray met nothing or went further.
+    const float hit = uintBitsToFloat(imageLoad(firstHits, ivec3(pixel, 3)).x & ~3u);
+    const float firstHit = pc.info.z != 0 ? 0.0 : hit < kSkyDistance ? hit : kSkyDistance;
+    float front;
+    const vec4 clouds = overlayClouds(pixel, vec2(renderSize), firstHit, front);
+    imageStore(cloudSamples, ivec2(block), clouds);
+    imageStore(cloudSampleDepths, ivec2(block), vec4(front, min(firstHit, kSkyDistance), 0.0, 0.0));
+#if RADSER2_GPU_COST
+    gpuCostAdd(pixel, kGpuCostCloudsMarch, gpuCostStart);
+#endif
+}

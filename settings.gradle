@@ -1,0 +1,28 @@
+pluginManagement {
+    repositories {
+        def localPluginRepo = file(".tmp/gradle-local-maven")
+        if (localPluginRepo.isDirectory()) {
+            maven {
+                name = "LocalGradlePluginCache"
+                url = uri(localPluginRepo)
+            }
+        }
+        maven {
+            name = "Fabric"
+            url = "https://maven.fabricmc.net/"
+        }
+        gradlePluginPortal()
+        mavenCentral()
+    }
+    resolutionStrategy {
+        eachPlugin {
+            if (requested.id.id == "net.fabricmc.fabric-loom") {
+                useModule("net.fabricmc:fabric-loom:${requested.version}")
+            }
+        }
+    }
+}
+
+rootProject.name = "minecraft-native-renderer"
+include "mod"
+include "bridge"

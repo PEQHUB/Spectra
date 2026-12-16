@@ -1,0 +1,30 @@
+.gradle/
+build/
+out/
+.tmp/
+*.user
+*.suo
+*.opensdf
+*.sdf
+*.VC.db
+*.pdb
+*.ilk
+*.log
+# Every native build tree (build, build-cost for the GPU cost heatmaps, and any other).
+native/build*/
+mod/build/
+bridge/build/
+mod/src/main/resources/renderer_runtime.dll
+mod/src/main/resources/renderer_runtime.lib
+
+# Generated evidence (bench summaries, captures) lives under results/.
+results/
+
+# Third-party SDK checkouts are never committed.
+external/
+
+__pycache__/
+*.pyc
+
+# Reference data generated locally by the Minecraft tests.
+native/src/tests/fixtures/minecraft-*.bin

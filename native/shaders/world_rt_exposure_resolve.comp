@@ -1,0 +1,536 @@
+// The auto exposure's resolve, once per frame between the meter and the
+// present pass: caps the environment's and the emitters' part of the
+// histogram, takes the mean log2 luminance between two weighted percentiles,
+// meters it as EV100, sets the target exposure by the 1:5 adaptation law and
+// moves the applied exposure towards it in log2. With PsychoVisual's eye on,
+// the eye's night/day law and adaptation (world_rt_eye.glsl) replace the law,
+// and the eye's state follows the eye's own field (world_rt_exposure.glsl,
+// kExposureFieldHigh), not the camera's mean: its photographic policy (the
+// cloud discount, the caps, its window and centre weighting) sets the
+// exposure but does not move the pupil, the pigment or the rods (psychov-
+// research research/14-radser2-psychovisual-change-report.md, P1).
+// One workgroup, one invocation per bin.
+// Design credits: native/src/frame/world_rt_exposure.h.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "world_rt_exposure.glsl"
+#include "world_rt_eye.glsl"
+
+// One invocation per bin of a population (kExposureBins); the host
+// dispatches a single workgroup.
+layout(local_size_x = 288, local_size_y = 1, local_size_z = 1) in;
+
+// ResolvePush in native/src/frame/world_rt_present_pass.cpp (172 bytes and
+// its padding).
+layout(push_constant) uniform WorldRtExposureResolvePush {
+    uvec2 histogram;
+    uvec2 state;
+    float key;
+    float minLog2Exposure;
+    float maxLog2Exposure;
+    float darkenSeconds;
+    float brightenSeconds;
+    float frameSeconds;
+    float lowPercentile;
+    float highPercentile;
+    float environmentCap;
+    float emissiveCap;
+    float lawReferenceEv100;
+    float lawSlope;
+    float lawFloorEv;
+    float ev100Offset;
+    uint resetSequence;
+    // WorldRtExposureMode in native/src/frame/world_rt_exposure.h.
+    uint mode;
+    // Manual mode's exposure: its camera EV100's, in log2.
+    float manualLog2Exposure;
+    // EV added to the automatic exposure after its range.
+    float compensation;
+    // 1 with PsychoVisual's eye on (automatic mode only).
+    uint eye;
+    // The camera's field (square degrees), for the pupil.
+    float eyeFieldDeg2;
+    // The time the eye advances by: the frame's, or 0 while the exposure is
+    // held.
+    float eyeSeconds;
+    // Spectra's PsychoVisual controls (frame/world_rt_present_pass.h,
+    // WorldRtEyeSettings): the night/day law's slope, its reference EV100 and
+    // floor (EV); the neural time constant (s); the after-effect's strength;
+    // the cone pigment's regeneration time (s); the observer's age (years).
+    float eyeSlope;
+    float eyeReferenceEv100;
+    float eyeFloorEv;
+    float eyeNeuralSeconds;
+    float eyeAfterEffectStrength;
+    float eyePigmentSeconds;
+    float eyeAge;
+    // The rods' loss times this (1 the thresholds'); the display EV per EV of
+    // the eye's deficit; the eye's speed, every time constant divided by it.
+    float eyeRodScale;
+    float eyeDarkSlope;
+    float eyeSpeed;
+    // 1 to adapt to the light's colour (B4), which then replaces the camera's
+    // white balance; the meter's workgroup sums, how many, and its samples'
+    // solid angle in the centre pixel's.
+    uint eyeColourAdaptation;
+    uvec2 adopted;
+    uint meterGroups;
+    float meterSolidAngle;
+    // The eye reset sequence: a new world or a jump of the day time, not a
+    // portal.
+    uint eyeResetSequence;
+    // The colour adaptation's viewer white luminance (cd/m^2): the screen's
+    // paper white, or 0 for the scene's white.
+    float eyeViewerWhite;
+    // The slow adaptation stage's weight: the display EV per EV it has still
+    // to follow.
+    float eyeSlowWeight;
+} pc;
+
+const uint kExposureManual = 1u;
+// The eye's field's window of cumulative weight: the camera's default, held
+// fixed so that the camera's settings do not move the eye. An engineering
+// choice: no observer data choose a window (research/13 §4).
+const float kEyeFieldLowPercentile = 0.50;
+const float kEyeFieldHighPercentile = 0.95;
+// The eye's slow adaptation stage's time constant (s; audit I §3).
+const float kEyeSlowSeconds = 4.0;
+
+// The scan's two buffers: each population's count through each bin, and the
+// eye's field's high and low weights through it.
+shared uvec3 cumulative[2][kExposureBins];
+shared uvec2 fieldCumulative[2][kExposureBins];
+// Each subgroup's sums of window shares, of shares times bin centres and of
+// shares times the bins' light (the window's mean light), with room for
+// subgroups of a single invocation.
+shared vec3 subgroupWindowSums[kExposureBins];
+shared vec2 subgroupFieldSums[kExposureBins];
+// The highest bin's weighted count, for the clip-high fraction.
+shared float highestBinWeight;
+// Each invocation's share of the meter's lit sums.
+shared vec4 adoptedSums[kExposureBins];
+
+void main() {
+    const uint bin = gl_LocalInvocationIndex;
+    ExposureHistogram histogram = ExposureHistogram(pc.histogram);
+    // This bin's surface, environment and emissive counts.
+    const uvec3 counts = uvec3(
+        histogram.bins[kExposureSurface * kExposureBins + bin],
+        histogram.bins[kExposureEnvironment * kExposureBins + bin],
+        histogram.bins[kExposureEmissive * kExposureBins + bin]);
+    const uvec2 fieldCounts = uvec2(histogram.bins[kExposureFieldHigh + bin], histogram.bins[kExposureFieldLow + bin]);
+
+    // Each population's count through this bin, exact in 32 bits (the host's
+    // stride keeps the whole histogram's sum below 2^32), by Hillis and
+    // Steele's scan (1986, "Data parallel algorithms", Communications of the
+    // ACM 29(12)): after the step at offset d each bin holds the sum of the 2d
+    // bins ending at it, so 9 steps cover 288 bins. The last bin holds the
+    // totals S, E and M.
+    uint current = 0u;
+    cumulative[current][bin] = counts;
+    fieldCumulative[current][bin] = fieldCounts;
+    memoryBarrierShared();
+    barrier();
+    for (uint offset = 1u; offset < kExposureBins; offset <<= 1u) {
+        uvec3 sum = cumulative[current][bin];
+        uvec2 fieldSum = fieldCumulative[current][bin];
+        if (bin >= offset) {
+            sum += cumulative[current][bin - offset];
+            fieldSum += fieldCumulative[current][bin - offset];
+        }
+        cumulative[current ^ 1u][bin] = sum;
+        fieldCumulative[current ^ 1u][bin] = fieldSum;
+        current ^= 1u;
+        memoryBarrierShared();
+        barrier();
+    }
+    const uvec3 through = cumulative[current][bin];
+    const uvec3 before = through - counts;
+    const vec3 totals = vec3(cumulative[current][kExposureBins - 1u]);
+    const uvec2 fieldThrough = fieldCumulative[current][bin];
+    const uvec2 fieldBefore = fieldThrough - fieldCounts;
+    const uvec2 fieldTotals = fieldCumulative[current][kExposureBins - 1u];
+    const float surface = totals.x;
+    const float environment = totals.y;
+    const float emissive = totals.z;
+
+    // The caps. A view with no surface is exposed for what it shows. With a
+    // surface, the environment may make up at most e and the emitters at most
+    // m of the capped total T = S + min(E, e T) + min(M, m T), blended in as
+    // the surface's share q of the samples grows. Every invocation computes
+    // these few scalars itself; they come out the same everywhere.
+    float environmentScale = 1.0;
+    float emissiveScale = 1.0;
+    if (surface > 0.0) {
+        const float environmentCap = clamp(pc.environmentCap, 0.0, 1.0);
+        const float emissiveCap = clamp(pc.emissiveCap, 0.0, 1.0);
+        // T's right side is the least of four lines, one per choice in each
+        // min(): S + E + M, S + e T + M, S + E + m T and S + (e + m) T. Its
+        // fixed point is the least of the lines' own fixed points: there every
+        // line lies on or above T and the least one meets it, while a line of
+        // slope 1 or more starts at S > 0 and stays above T. So T is the least
+        // of S + E + M, (S + M) / (1 - e), (S + E) / (1 - m) and
+        // S / (1 - e - m), each a few roundings from exact, with no case
+        // tests. A line whose denominator is at most 1e-6 is left out rather
+        // than divided by.
+        float cappedTotal = surface + environment + emissive;
+        if (1.0 - environmentCap > 1.0e-6) {
+            cappedTotal = min(cappedTotal, (surface + emissive) / (1.0 - environmentCap));
+        }
+        if (1.0 - emissiveCap > 1.0e-6) {
+            cappedTotal = min(cappedTotal, (surface + environment) / (1.0 - emissiveCap));
+        }
+        if (1.0 - environmentCap - emissiveCap > 1.0e-6) {
+            cappedTotal = min(cappedTotal, surface / (1.0 - environmentCap - emissiveCap));
+        }
+        const float surfaceShare = surface / max(surface + environment + emissive, 1.0);
+        const float environmentBlend =
+            smoothstep(0.0, max(1.0 - environmentCap, 1.0e-6), surfaceShare);
+        const float emissiveBlend = smoothstep(0.0, max(1.0 - emissiveCap, 1.0e-6), surfaceShare);
+        const float environmentKept = (1.0 - environmentBlend) * environment
+            + environmentBlend * min(environment, environmentCap * cappedTotal);
+        const float emissiveKept = (1.0 - emissiveBlend) * emissive
+            + emissiveBlend * min(emissive, emissiveCap * cappedTotal);
+        if (environment > 0.0) {
+            environmentScale = min(1.0, environmentKept / environment);
+        }
+        if (emissive > 0.0) {
+            emissiveScale = min(1.0, emissiveKept / emissive);
+        }
+    }
+    // A bin's weighted count is its surface count plus its environment and
+    // emissive counts times their scales; the metered weight P is the total.
+    const vec3 scales = vec3(1.0, environmentScale, emissiveScale);
+    const float meteredWeight = dot(totals, scales);
+
+    // Nothing metered: a state that never metered gets the exposure of a noon
+    // scene at the key and stays uninitialized; one that did keeps all it
+    // holds. Every invocation sees the same P and leaves here together.
+    // Manual mode needs no measurement: it takes its camera's exposure.
+    if (!(meteredWeight > 0.0)) {
+        if (bin == 0u) {
+            ExposureState state = ExposureState(pc.state);
+            const float previousExposure = state.exposure;
+            if (pc.mode == kExposureManual) {
+                state.exposure = exp2(pc.manualLog2Exposure);
+                state.initialized = 1u;
+                // Manual keeps the camera: no eye ran.
+                state.eyeActive = 0u;
+                state.log2Target = pc.manualLog2Exposure;
+                state.log2Applied = pc.manualLog2Exposure;
+                state.resetSequence = pc.resetSequence;
+            } else if (!(state.initialized == 1u && previousExposure > 0.0
+                    && exposureIsFinite(previousExposure))) {
+                state.exposure = pc.key * exp2(pc.ev100Offset - pc.lawReferenceEv100);
+                state.initialized = 0u;
+            }
+        }
+        return;
+    }
+
+    // The trimmed mean: the weighted mean of the bin centres inside the
+    // window [L, H] of cumulative weight between the low and the high
+    // percentile, with the parts of the edge bins inside it.
+    const float total = max(meteredWeight, 1.0);
+    const float lowFraction = clamp(min(pc.lowPercentile, pc.highPercentile), 0.0, 1.0);
+    const float highFraction = clamp(max(pc.lowPercentile, pc.highPercentile), 0.0, 1.0);
+    const float windowLow = min(floor(total * lowFraction), total - 1.0);
+    const float windowHigh = min(max(ceil(total * highFraction), windowLow + 1.0), total);
+    // This bin covers [C, C + c] of the cumulative weight. Both ends come from
+    // the exact integer counts, so an empty bin has no width, rounding does
+    // not accumulate along the bins, and the last bin ends at P.
+    const float binStart = dot(vec3(before), scales);
+    const float binEnd = dot(vec3(through), scales);
+    const float share = max(min(binEnd, windowHigh) - max(binStart, windowLow), 0.0);
+    const float binLog2 = exposureBinCentre(bin);
+    const vec3 windowSums = subgroupAdd(vec3(share, share * binLog2, share * exp2(binLog2)));
+    if (subgroupElect()) {
+        subgroupWindowSums[gl_SubgroupID] = windowSums;
+    }
+    // The eye's field's trimmed mean the same way, over its own window, its
+    // weights 256 high + low.
+    const float fieldTotal = max(256.0 * float(fieldTotals.x) + float(fieldTotals.y), 1.0);
+    const float fieldWindowLow = min(floor(fieldTotal * kEyeFieldLowPercentile), fieldTotal - 1.0);
+    const float fieldWindowHigh =
+        min(max(ceil(fieldTotal * kEyeFieldHighPercentile), fieldWindowLow + 1.0), fieldTotal);
+    const float fieldShare = max(min(256.0 * float(fieldThrough.x) + float(fieldThrough.y), fieldWindowHigh)
+        - max(256.0 * float(fieldBefore.x) + float(fieldBefore.y), fieldWindowLow), 0.0);
+    const vec2 fieldSums = subgroupAdd(vec2(fieldShare, fieldShare * exposureBinCentre(bin)));
+    if (subgroupElect()) {
+        subgroupFieldSums[gl_SubgroupID] = fieldSums;
+    }
+    const float binWeight = dot(vec3(counts), scales);
+    if (bin == kExposureBins - 1u) {
+        highestBinWeight = binWeight;
+    }
+    memoryBarrierShared();
+    barrier();
+    // The adopted white's sums: each invocation adds every kExposureBins-th
+    // workgroup's in order, and the first adds theirs in order.
+    vec4 adoptedShare = vec4(0.0);
+    if (pc.eyeColourAdaptation != 0u) {
+        ExposureAdoptedWhite adopted = ExposureAdoptedWhite(pc.adopted);
+        for (uint group = bin; group < min(pc.meterGroups, kExposureMaxMeterGroups); group += kExposureBins) {
+            adoptedShare += adopted.groups[group];
+        }
+    }
+    adoptedSums[bin] = adoptedShare;
+    memoryBarrierShared();
+    barrier();
+    if (bin != 0u) {
+        return;
+    }
+
+    vec3 sums = vec3(0.0);
+    for (uint subgroup = 0u; subgroup < gl_NumSubgroups; ++subgroup) {
+        sums += subgroupWindowSums[subgroup];
+    }
+    const float meanLog2 = sums.x > 0.0 ? sums.y / sums.x : 0.0;
+    // The same window's mean light (log2 cd/m^2): the light the meter's
+    // view catches, which the few lit surfaces of a dark scene carry where
+    // its log-average follows the dark around them. Never below the
+    // log-average (the arithmetic mean is at least the geometric).
+    const float lightLog2 = sums.x > 0.0 && sums.z > 0.0 ? max(log2(sums.z / sums.x), meanLog2) : meanLog2;
+    // The eye's field, or the camera's mean where the field holds no weight.
+    vec2 fieldWindow = vec2(0.0);
+    for (uint subgroup = 0u; subgroup < gl_NumSubgroups; ++subgroup) {
+        fieldWindow += subgroupFieldSums[subgroup];
+    }
+    const float eyeLog2Field = fieldWindow.x > 0.0 ? fieldWindow.y / fieldWindow.x : meanLog2;
+
+    // Reflected-light metering (ISO 2720:1974): EV100 = log2(L S / K) with L
+    // in cd/m^2, ISO S = 100 and K = 12.5, so log2 L plus log2(8).
+    const float ev100 = meanLog2 + pc.ev100Offset;
+    const bool manual = pc.mode == kExposureManual;
+    const bool eye = pc.eye != 0u && !manual;
+    ExposureState state = ExposureState(pc.state);
+    const float previousExposure = state.exposure;
+    const bool initialized = state.initialized == 1u && previousExposure > 0.0
+        && exposureIsFinite(previousExposure);
+    const bool continuing = initialized && state.resetSequence == pc.resetSequence;
+    // The eye's state lives through portals, which reset the rest (audit E
+    // §5: adaptation persists through them); a new world or a jump of the
+    // day time starts it afresh.
+    const bool eyeKept = initialized && state.eyeActive == 1u && state.eyeResetSequence == pc.eyeResetSequence;
+
+    // The 1:5 adaptation law: a scene darker than its reference renders
+    // darker by a fifth of its distance from it in EV, down to the floor. It
+    // never brightens, and manual mode has none.
+    float compensation = manual
+        ? 0.0
+        : min(max(pc.lawSlope * (ev100 - pc.lawReferenceEv100), pc.lawFloorEv), 0.0);
+    // PsychoVisual's eye instead (world_rt_eye.glsl): the neural adapting
+    // luminance follows the eye's field; the pupil sets the retinal
+    // illuminances that bleach the cone pigment and the rods' (by the scene
+    // light's scotopic ratio), whose losses dim the scene; the night/day law
+    // places the steady state, down to its floor, and the deficit dims it
+    // from there, below the floor too (audit I §2: the floor otherwise hides
+    // every transient under 0.026 cd/m^2, so noon to a dark cave showed none).
+    // A state another branch or reset left snaps to the steady state.
+    float eyeLog2Neural = eyeLog2Field;
+    float eyeLog2Slow = eyeLog2Field;
+    float eyePigment = 1.0;
+    float eyePupil = 0.0;
+    float eyeTrolands = 0.0;
+    float eyeAfter = 0.0;
+    float eyeScotopic = 0.0;
+    float eyeOpsin = 0.0;
+    float eyeRodFast = 0.0;
+    float eyeRodSlow = 0.0;
+    float eyeRodLoss = 0.0;
+    float eyeLoss = 0.0;
+    // The night/day law at the eye's adapting luminance, and how far into
+    // the night it is: 0 by day, 1 at the law's floor.
+    float eyeLaw = 0.0;
+    float eyeNight = 0.0;
+    if (eye) {
+        const bool eyeContinuing = eyeKept;
+        const float seconds = max(pc.eyeSeconds, 0.0) * max(pc.eyeSpeed, 1.0);
+        const float adapting = exp2(eyeLog2Field);
+        eyePupil = eyePupilMm(adapting, pc.eyeFieldDeg2, pc.eyeAge);
+        eyeTrolands = adapting * kEyePi * eyePupil * eyePupil / 4.0;
+        // The meter's light, or a mean daylight and firelight one without it.
+        const uint scotopicWeight = histogram.bins[kExposureScotopicWeight];
+        eyeScotopic = scotopicWeight > 0u
+            ? 16.0 * float(histogram.bins[kExposureScotopicRatio]) / float(scotopicWeight) : 2.0;
+        const float scotopicTrolands = eyeTrolands * eyeScotopic;
+        if (eyeContinuing) {
+            // A time constant of 0 follows at once.
+            const float follow = pc.eyeNeuralSeconds > 0.0 ? 1.0 - exp(-seconds / pc.eyeNeuralSeconds) : 1.0;
+            eyeLog2Neural = state.eyeLog2Neural + (eyeLog2Field - state.eyeLog2Neural) * follow;
+            // The slow stage follows the neural one, 4 s behind: the exact
+            // step of the two over the frame's time, its light held, so any
+            // split of the time gives the same (the neural one's at once if
+            // its time constant is 0, and the limit where the two meet).
+            const float slowKept = exp(-seconds / kEyeSlowSeconds);
+            const float neural = pc.eyeNeuralSeconds;
+            const float carried = abs(neural - kEyeSlowSeconds) < 1.0e-3 * kEyeSlowSeconds
+                ? seconds / kEyeSlowSeconds * slowKept
+                : neural / (neural - kEyeSlowSeconds) * ((1.0 - follow) - slowKept);
+            eyeLog2Slow = eyeLog2Field + (state.eyeLog2Slow - eyeLog2Field) * slowKept
+                + (state.eyeLog2Neural - eyeLog2Field) * carried;
+            eyePigment = eyePigmentStep(state.eyePigment, eyeTrolands, seconds, pc.eyePigmentSeconds);
+            eyeOpsin = rodOpsinStep(state.eyeRodOpsin, scotopicTrolands, seconds);
+            const float level = rodLevel(scotopicTrolands, eyeOpsin);
+            eyeRodFast = rodMemoryStep(state.eyeRodFast, level, seconds, kRodFastSeconds);
+            eyeRodSlow = rodMemoryStep(state.eyeRodSlow, min(level, kRodSlowCap), seconds, kRodSlowSeconds);
+        } else {
+            eyePigment = eyePigmentSteady(eyeTrolands);
+            eyeOpsin = rodOpsinSteady(scotopicTrolands);
+            eyeRodFast = rodLevel(scotopicTrolands, eyeOpsin);
+            eyeRodSlow = min(eyeRodFast, kRodSlowCap);
+        }
+        eyeAfter = eyeAfterEffect(eyePigment, eyeTrolands, pc.eyeAfterEffectStrength);
+        eyeRodLoss = pc.eyeRodScale * rodLoss(eyeOpsin, eyeRodFast, eyeRodSlow, scotopicTrolands);
+        eyeLoss = eyeDeficit(adapting, eyeAfter, eyeRodLoss);
+        // The slow stage (audit I §3): a subtractive adaptation that reaches
+        // its steady state over 10-15 s (Hayhoe, Levin & Koshel 1992), here
+        // a 4-second stage after the neural one; the display shows its weight
+        // of what it has still to follow, brighter after a step up and darker
+        // after a step down, below the law's floor too.
+        eyeLaw = eyeLawCompensation(eyeLog2Neural + pc.ev100Offset, pc.eyeReferenceEv100, pc.eyeSlope, pc.eyeFloorEv);
+        eyeNight = clamp(eyeLaw / min(pc.eyeFloorEv, -1.0e-3), 0.0, 1.0);
+        compensation = eyeLaw - pc.eyeDarkSlope * eyeLoss * log2(10.0) + pc.eyeSlowWeight * (eyeLog2Neural - eyeLog2Slow);
+        if (pc.eyeColourAdaptation != 0u) {
+            // The adopted white (audit E §4): the lit surfaces' irradiance,
+            // luminance-weighted, and their mean white luminance, each over
+            // solid angle; trusted as their share of the view's solid angle
+            // grows from 5% to 30%, and otherwise the
+            // gains fall back to the display's (the End's sky has no light to
+            // adapt to). The viewer adapts to D65 at the scene's white
+            // luminance, so a D65 scene is shown as it is, or at the screen's
+            // paper white (eyeViewerWhite, E §4's switch).
+            vec4 lit = vec4(0.0);
+            for (uint share = 0u; share < kExposureBins; ++share) {
+                lit += adoptedSums[share];
+            }
+            vec3 white709 = vec3(1.0);
+            float whiteLuminance = 15.0;
+            float confidence = 0.0;
+            if (lit.w > 0.0 && lit.y > 0.0) {
+                const vec3 xyz = lit.xyz / lit.y;
+                white709 = max(vec3(3.2409699 * xyz.x - 1.5373832 * xyz.y - 0.4986108 * xyz.z,
+                    -0.9692436 * xyz.x + 1.8759675 * xyz.y + 0.0415551 * xyz.z,
+                    0.0556301 * xyz.x - 0.2039770 * xyz.y + 1.0569715 * xyz.z), vec3(1.0e-6));
+                whiteLuminance = lit.y / lit.w;
+                confidence = clamp((lit.w / max(pc.meterSolidAngle, 1.0) - 0.05) / 0.25, 0.0, 1.0);
+                state.eyeAdoptedWhite = vec4(xyz.x / (xyz.x + 1.0 + xyz.z), 1.0 / (xyz.x + 1.0 + xyz.z),
+                    whiteLuminance, confidence);
+            } else {
+                state.eyeAdoptedWhite = vec4(0.3127, 0.3290, 0.0, 0.0);
+            }
+            const vec3 display = eyeAdaptationGain(vec3(1.0), pc.eyeViewerWhite > 0.0 ? pc.eyeViewerWhite
+                : whiteLuminance);
+            const vec3 scene = confidence * eyeAdaptationGain(white709, whiteLuminance) + (1.0 - confidence) * display;
+            // Two exponentials on the log gains, 0.63 by 1.1 s and 0.37 by
+            // 43 s (Fairchild & Reniff 1995: 90% at a minute; audit E §2).
+            const vec3 target = log(scene / display);
+            vec3 fast = target;
+            vec3 slow = target;
+            if (eyeContinuing) {
+                fast = state.eyeChromaticFast.xyz + (target - state.eyeChromaticFast.xyz) * (1.0 - exp(-seconds / 1.1));
+                slow = state.eyeChromaticSlow.xyz + (target - state.eyeChromaticSlow.xyz) * (1.0 - exp(-seconds / 43.0));
+            }
+            state.eyeChromaticFast = vec4(fast, 0.0);
+            state.eyeChromaticSlow = vec4(slow, 0.0);
+            const vec3 gain = exp(0.63 * fast + 0.37 * slow);
+            // Linear BT.709 -> CAT16 RGB, the gains, and back, as rows.
+            for (int row = 0; row < 3; ++row) {
+                vec3 matrixRow = vec3(0.0);
+                for (int k = 0; k < 3; ++k) {
+                    matrixRow += k709FromCat16[row][k] * gain[k] * kCat16From709[k];
+                }
+                state.eyeWhite[row] = vec4(matrixRow, 0.0);
+            }
+        }
+    }
+    float log2Target = pc.manualLog2Exposure;
+    if (!manual) {
+        // Reinhard et al. 2002, "Photographic Tone Reproduction for Digital
+        // Images", equations 1 and 2: the scene's log-average luminance, here
+        // 2^mean (the camera's, with the eye too), maps to the key. Then the law's
+        // compensation, within the bounds: in log2, log2(key) + compensation
+        // - mean, where a key at or below 0 meets the lower bound. The user's
+        // compensation comes after the bounds, so it holds at their ends too.
+        log2Target = pc.minLog2Exposure;
+        if (pc.key > 0.0) {
+            float metered = log2(pc.key) + compensation - meanLog2;
+            if (eye) {
+                // At night the eye adapts to the light it catches, not to the
+                // dark between the lights: its law, taken at the window's
+                // mean light, shows that light at key 2^c. Torch-lit ground at
+                // tens of cd/m^2 in a village otherwise dark carries the mean
+                // light, where the log-average sat with the dark some 10 EV
+                // below and the night law's -5 EV left the lit ground far
+                // over white. By day the photographic meter alone holds (the
+                // law gives 0 there); from dusk the eye's metering takes over
+                // as the law darkens toward its floor, and it only ever
+                // darkens: an evenly dark scene, whose mean light is its
+                // log-average, keeps its exposure.
+                const float lit = log2(pc.key)
+                    + eyeLawCompensation(lightLog2 + pc.ev100Offset, pc.eyeReferenceEv100, pc.eyeSlope, pc.eyeFloorEv)
+                    + (compensation - eyeLaw) - lightLog2;
+                metered += eyeNight * min(lit - metered, 0.0);
+            }
+            log2Target = max(metered, pc.minLog2Exposure);
+        }
+        log2Target = min(log2Target, pc.maxLog2Exposure) + pc.compensation;
+    }
+
+    // Adaptation. Manual mode, a state that is not initialized, and one
+    // adapted under another reset sequence snap to the target. Otherwise the
+    // log2 exposure relaxes towards the target by the exact step of dx/dt =
+    // (target - x) / tau, so it composes over any split of the elapsed time:
+    // slowly as the exposure rises (the eye adapting to the dark), fast as it
+    // falls. The eye's target relaxes so too, on the eye's clock: its neural
+    // adaptation follows the light within a tenth of a second, as the
+    // retina's gain does, but that gain is local, and a whole frame exposed by
+    // it would pump with every turn of the view.
+    float log2Applied = log2Target;
+    if (!manual && (eye ? eyeKept : continuing)) {
+        // A subnormal exposure flushed to 0 would give -infinity and then
+        // NaN; -149 is the log2 of the least subnormal.
+        const float previous = max(log2(previousExposure), -149.0);
+        const float towardsTarget = log2Target - previous;
+        const float timeConstant =
+            max(towardsTarget > 0.0 ? pc.darkenSeconds : pc.brightenSeconds, 1.0e-4);
+        // The eye's on its own clock (the game's), the camera's on the frame's.
+        log2Applied = previous + towardsTarget
+            * clamp(1.0 - exp(-max(eye ? pc.eyeSeconds : pc.frameSeconds, 0.0) / timeConstant), 0.0, 1.0);
+    }
+
+    state.exposure = exp2(log2Applied);
+    state.initialized = 1u;
+    state.ev100 = ev100;
+    state.log2Target = log2Target;
+    state.log2Applied = log2Applied;
+    state.clipLowFraction = binWeight / total;
+    state.clipHighFraction = highestBinWeight / total;
+    state.resetSequence = pc.resetSequence;
+    state.environmentScale = environmentScale;
+    state.environmentFraction = environmentScale * environment / total;
+    state.emissiveScale = emissiveScale;
+    state.emissiveFraction = emissiveScale * emissive / total;
+    state.compensation = compensation;
+    state.meteredWeight = meteredWeight;
+    state.eyeActive = eye ? 1u : 0u;
+    state.eyeResetSequence = pc.eyeResetSequence;
+    state.eyeLog2Neural = eyeLog2Neural;
+    state.eyeLog2Slow = eyeLog2Slow;
+    state.eyePigment = eyePigment;
+    state.eyePupilMm = eyePupil;
+    state.eyeTrolands = eyeTrolands;
+    state.eyeAfterEffect = eyeAfter;
+    state.eyeScotopicRatio = eyeScotopic;
+    state.eyeRodOpsin = eyeOpsin;
+    state.eyeRodFast = eyeRodFast;
+    state.eyeRodSlow = eyeRodSlow;
+    state.eyeRodLoss = eyeRodLoss;
+    state.eyeDeficit = eyeLoss;
+    state.eyeField = vec4(eyeLog2Field, fieldTotal / 65535.0, lightLog2, eyeNight);
+}

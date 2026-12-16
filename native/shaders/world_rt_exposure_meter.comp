@@ -1,0 +1,296 @@
+// The auto exposure's meter, once per frame before the resolve: samples the
+// unexposed radiance the frame shows under every stride-th ring pixel each
+// way and adds each sample's centre weight to the histogram bin of its
+// luminance, in its population (surface, environment or emissive), and its
+// eye-field weight to the eye's field bin of its own luminance
+// (world_rt_exposure.glsl, kExposureFieldHigh). The sample at the ring's
+// centre also writes the state's centre probe.
+// Design credits: native/src/frame/world_rt_exposure.h.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "world_rt_exposure.glsl"
+#include "world_rt_eye.glsl"
+
+// One sample per invocation (kMeterGroupSize in world_rt_present_pass.cpp).
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// The unexposed radiance (cd/m^2) the frame shows, linear BT.709, at
+// sourceExtent.
+layout(set = 0, binding = 0, rgba32f) uniform readonly image2D source;
+// The primary hit's view depth at guideExtent: kSkyDepth where the primary
+// ray missed (sky, sun, moon, stars).
+layout(set = 0, binding = 2, r32f) uniform readonly image2D linearDepth;
+// The primary hit's diffuse albedo at guideExtent: alpha 1 where the hit
+// surface emits light, 0 otherwise; where the primary ray missed, the share
+// of the sky the clouds hide.
+layout(set = 0, binding = 3, rgba16f) uniform readonly image2D diffuseAlbedo;
+// The primary hit's specular albedo, Ray Reconstruction's guide: what its
+// specular lobe reflects of the light about it.
+layout(set = 0, binding = 15, rgba16f) uniform readonly image2D specularAlbedo;
+// Its shading normal and linear roughness (w), sqrt(GGX alpha).
+layout(set = 0, binding = 18, rgba16f) uniform readonly image2D normalRoughness;
+// Ray Reconstruction's transparency layer, premultiplied, at sourceExtent:
+// while overlay says so, the present pass lays it over the source, a bare
+// trace whose overlay went there for Ray Reconstruction, which then did not
+// run (shaders/world_rt_present.comp).
+layout(set = 0, binding = 7, rgba32f) uniform readonly image2D transparency;
+
+// MeterPush in native/src/frame/world_rt_present_pass.cpp (64 bytes).
+layout(push_constant) uniform WorldRtExposureMeterPush {
+    uvec2 histogram;
+    uvec2 state;
+    uvec2 sourceExtent;
+    uvec2 targetExtent;
+    uvec2 guideExtent;
+    uint stride;
+    float centreSigma;
+    float centreFloor;
+    // 1 to lay the transparency layer over the source, as the present pass
+    // does.
+    uint overlay;
+    // ExposureAdoptedWhite: this frame's workgroup sums.
+    uvec2 adopted;
+    // The ring's focal length in pixels.
+    float focal;
+    // The eye's field weighting (world_rt_exposure.glsl, kExposureField*).
+    uint fieldWeighting;
+} pc;
+
+// The depth shaders/world_rt.rgen writes where the primary ray missed
+// (kSkyDistance there).
+const float kSkyDepth = 65504.0;
+
+// A weight that leans towards the image centre: a Gaussian of width sigma in
+// c = 2 uv - 1 (the centre at 0, the corners at +-1) over a floor f, so the
+// edges still count.
+float centreWeight(vec2 centred, float sigma, float floorWeight) {
+    return floorWeight + (1.0 - floorWeight) * exp(-dot(centred, centred) / (2.0 * sigma * sigma));
+}
+
+// The eye's field weight centre: the camera meter's default centre weighting
+// (WorldRtExposureSettings: sigma 0.35, floor 0.15), held fixed so that the
+// camera's settings do not move the eye (research/14 P1).
+const float kEyeFieldSigma = 0.35;
+const float kEyeFieldFloor = 0.15;
+
+// The eye's field weight, in [0, 1], of a sample at `centred` (c = 2 uv - 1),
+// `offset` pixels from the image centre with focal length `focal` (pixels), by
+// the weighting (research/13 compares the three; none has observer data):
+// - centre: centreWeight at the sigma and floor above;
+// - uniform: every sample alike;
+// - Watson (experimental): both eyes' retinal ganglion cell density
+//   (world_rt_eye.glsl, eyeFieldDensity) at the sample's direction on an
+//   azimuthal-equidistant chart about the image centre, times the sample's
+//   area on that chart, cos^3 theta (the pinhole's solid angle) times
+//   theta / sin theta (the chart's), over the centre's. It assumes the eye
+//   fixates the centre, and that an anatomical density weighs adaptation,
+//   both unmeasured; it gives the central 5 degrees 31% of the weight at a
+//   90 degree field, against the centre Gaussian's 3.3% (research/13 §4).
+float eyeFieldWeight(uint weighting, vec2 centred, vec2 offset, float focal) {
+    if (weighting == kExposureFieldUniform) {
+        return 1.0;
+    }
+    if (weighting == kExposureFieldWatson) {
+        const float lateral = length(offset);
+        if (!(lateral > 0.0)) {
+            return 1.0;
+        }
+        const float hypotenuse = sqrt(focal * focal + lateral * lateral);
+        const float theta = atan(lateral, focal);
+        const float cosine = focal / hypotenuse;
+        const vec2 field = vec2(offset.x, -offset.y) * (degrees(theta) / lateral);
+        return clamp(eyeFieldDensity(field) * cosine * cosine * cosine * theta * hypotenuse / lateral, 0.0, 1.0);
+    }
+    return centreWeight(centred, kEyeFieldSigma, kEyeFieldFloor);
+}
+
+const uint kGroupInvocations = 16u * 16u;
+// The histogram index of an invocation without a valid sample.
+const uint kNoBin = 0xFFFFFFFFu;
+
+// The workgroup's own histogram, added to the frame's with one atomic per
+// bin its samples reached.
+shared uint groupHistogram[kExposureHistogramWords];
+// Each subgroup's sums over its lit surfaces (subgroups of 4 or more).
+shared vec4 groupLit[kGroupInvocations / 4u];
+
+void main() {
+    const uint thread = gl_LocalInvocationIndex;
+    for (uint index = thread; index < kExposureHistogramWords; index += kGroupInvocations) {
+        groupHistogram[index] = 0u;
+    }
+    memoryBarrierShared();
+    barrier();
+
+    // This invocation's sample: its histogram index (population and bin) and
+    // its weight in 1/256, if it has a valid one.
+    uint histogramIndex = kNoBin;
+    uint weight = 0u;
+    // Its eye-field bin and weight in 1/65535.
+    uint fieldBin = kNoBin;
+    uint fieldWeight = 0u;
+    // Its eye-field weight in 1/256, and that times its light's scotopic over
+    // photopic ratio, where it has light.
+    uvec2 scotopic = uvec2(0u);
+    // Where it is a lit surface, the CIE XYZ of its irradiance, as a white
+    // surface there would show it, and 1, each times its solid angle in the
+    // centre pixel's (audit E §4: not emitters, sky or near-black surfaces,
+    // which say little of the light). E's I is the diffuse radiance over the
+    // diffuse albedo; the radiance holds the specular light too, so it goes
+    // over all the albedo there is, diffuse and specular. Where the specular
+    // lobe sees the light the diffuse does, as on rough surfaces, that is
+    // exact; where it reflects a brighter or dimmer view, each channel lies
+    // between the two lights, where over the diffuse albedo alone a glossy
+    // dark channel multiplied the reflection by up to 100. Its colour is then
+    // off by up to the spread of the specular share across the channels
+    // times the view's departure from the light, 4x that facing a view four
+    // times as bright; a rough lobe sees about what the diffuse sees. So a
+    // sample counts 1 - min(8 spread (1 - alpha)^2, 1): rough or neutral
+    // surfaces fully (grass 0.95, leaves 0.66), glossy coloured ones not at
+    // all (a red one of roughness 0.7 0), and a view of nothing else, which
+    // the confidence then finds unlit, keeps the display's white.
+    vec4 lit = vec4(0.0);
+    const uint stride = max(pc.stride, 1u);
+    const uvec2 pixel = gl_GlobalInvocationID.xy * stride;
+    if (all(lessThan(pixel, pc.targetExtent))) {
+        // The source pixel under the ring pixel's centre, floor((p + 0.5)
+        // source / target): the radiance the present pass shows there when
+        // the extents match, and the nearest of the four it blends when not.
+        const ivec2 sourcePixel = ivec2(min(
+            uvec2((vec2(pixel) + 0.5) * vec2(pc.sourceExtent) / vec2(pc.targetExtent)),
+            pc.sourceExtent - 1u));
+        vec3 sampled = imageLoad(source, sourcePixel).rgb;
+        if (pc.overlay != 0u) {
+            const vec4 layer = imageLoad(transparency, sourcePixel);
+            sampled = max(sampled, vec3(0.0)) * (1.0 - clamp(layer.a, 0.0, 1.0)) + max(layer.rgb, vec3(0.0));
+        }
+        // A NaN or infinite sample counts nowhere and writes nothing.
+        if (exposureIsFinite(sampled)) {
+            const vec3 radiance = max(sampled, vec3(0.0));
+            // The ring pixel's centre's offset (pixels) from the image centre.
+            const vec2 offset = vec2(pixel) + 0.5 - 0.5 * vec2(pc.targetExtent);
+            // The first rule that matches: the primary ray missed, it hit a
+            // surface that emits, or one that only reflects.
+            // The guides under the same ring pixel's centre.
+            const ivec2 guidePixel = ivec2(min(
+                uvec2((vec2(pixel) + 0.5) * vec2(pc.guideExtent) / vec2(pc.targetExtent)),
+                pc.guideExtent - 1u));
+            uint population = kExposureSurface;
+            // Where the ray missed, the share of the sky the clouds hide
+            // (shaders/world_rt.rgen, OVERLAY): the meter takes a cloud at an
+            // eighth of its luminance, so that it renders three stops over
+            // the key, white with texture, where Adams' zone system places
+            // white clouds (zone VIII), rather than at the key.
+            float clouded = 0.0;
+            if (imageLoad(linearDepth, guidePixel).r >= kSkyDepth) {
+                population = kExposureEnvironment;
+                clouded = clamp(imageLoad(diffuseAlbedo, guidePixel).a, 0.0, 1.0);
+            } else if (imageLoad(diffuseAlbedo, guidePixel).a > 0.5) {
+                population = kExposureEmissive;
+            } else {
+                const vec3 albedo = imageLoad(diffuseAlbedo, guidePixel).rgb;
+                if (exposureLuminance(albedo) > 0.02) {
+                    const vec3 specular = imageLoad(specularAlbedo, guidePixel).rgb;
+                    const vec3 reflectance = albedo + specular;
+                    const vec3 irradiance = radiance / max(reflectance, vec3(0.01));
+                    if (exposureLuminance(irradiance) > 1.0e-3) {
+                        const vec3 share = specular / max(reflectance, vec3(1.0e-4));
+                        const float spread = max(max(share.r, share.g), share.b) - min(min(share.r, share.g), share.b);
+                        const float roughness = clamp(imageLoad(normalRoughness, guidePixel).w, 0.0, 1.0);
+                        const float gloss = (1.0 - roughness * roughness) * (1.0 - roughness * roughness);
+                        const float trust = 1.0 - min(8.0 * spread * gloss, 1.0);
+                        const float cosine = pc.focal * inversesqrt(pc.focal * pc.focal + dot(offset, offset));
+                        lit = trust * cosine * cosine * cosine * vec4(dot(kXyzFrom709[0], irradiance),
+                            dot(kXyzFrom709[1], irradiance), dot(kXyzFrom709[2], irradiance), 1.0);
+                    }
+                }
+            }
+            histogramIndex = population * kExposureBins
+                + exposureBin(exposureLuminance(radiance) * mix(1.0, 0.125, clouded));
+            // The weight leans towards the image centre (centreWeight), in
+            // whole 1/256.
+            const vec2 uv = (vec2(pixel) + 0.5) / vec2(pc.targetExtent);
+            const vec2 centred = 2.0 * uv - 1.0;
+            weight = uint(roundEven(256.0
+                * centreWeight(centred, max(pc.centreSigma, 0.01), clamp(pc.centreFloor, 0.0, 1.0))));
+            // The eye sees the light as it is: no cloud discount, and every
+            // population in full.
+            const float luminance = exposureLuminance(radiance);
+            fieldBin = exposureBin(luminance);
+            fieldWeight = uint(roundEven(65535.0 * eyeFieldWeight(pc.fieldWeighting, centred, offset, pc.focal)));
+            if (luminance > 0.0) {
+                const uint fieldWeight256 = (fieldWeight + 128u) >> 8u;
+                const float ratio = dot(kExposureScotopicRgb, radiance) / luminance;
+                scotopic = uvec2(fieldWeight256,
+                    (fieldWeight256 * uint(clamp(ratio * 64.0 + 0.5, 0.0, 1023.0)) + 512u) >> 10u);
+            }
+            if (all(equal(gl_GlobalInvocationID.xy, (pc.targetExtent / 2u) / stride))) {
+                ExposureState(pc.state).centreProbe = vec4(radiance, float(population));
+            }
+        }
+    }
+
+    // Integer atomics keep every bin the exact sum of its weights in any
+    // order. Where a whole subgroup's samples share one bin (sky, a wall), the
+    // subgroup adds their sum with one atomic. Control flow is uniform here
+    // again, so every invocation of the subgroup takes part in the vote.
+    if (subgroupAllEqual(histogramIndex)) {
+        const uint subgroupWeight = subgroupAdd(weight);
+        if (subgroupElect() && histogramIndex != kNoBin) {
+            atomicAdd(groupHistogram[histogramIndex], subgroupWeight);
+        }
+    } else if (histogramIndex != kNoBin) {
+        atomicAdd(groupHistogram[histogramIndex], weight);
+    }
+    // The eye's field the same way, its weight's high and low bytes in their
+    // own bins.
+    if (subgroupAllEqual(fieldBin)) {
+        const uvec2 subgroupField = subgroupAdd(uvec2(fieldWeight >> 8u, fieldWeight & 255u));
+        if (subgroupElect() && fieldBin != kNoBin) {
+            atomicAdd(groupHistogram[kExposureFieldHigh + fieldBin], subgroupField.x);
+            atomicAdd(groupHistogram[kExposureFieldLow + fieldBin], subgroupField.y);
+        }
+    } else if (fieldBin != kNoBin) {
+        atomicAdd(groupHistogram[kExposureFieldHigh + fieldBin], fieldWeight >> 8u);
+        atomicAdd(groupHistogram[kExposureFieldLow + fieldBin], fieldWeight & 255u);
+    }
+    const vec4 subgroupLit = subgroupAdd(lit);
+    if (subgroupElect()) {
+        groupLit[gl_SubgroupID] = subgroupLit;
+    }
+    const uvec2 subgroupScotopic = subgroupAdd(scotopic);
+    if (subgroupElect() && subgroupScotopic.x != 0u) {
+        atomicAdd(groupHistogram[kExposureScotopicWeight], subgroupScotopic.x);
+        atomicAdd(groupHistogram[kExposureScotopicRatio], subgroupScotopic.y);
+    }
+    memoryBarrierShared();
+    barrier();
+
+    // The workgroup's lit sums, its subgroups' in order.
+    const uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (thread == 0u && group < kExposureMaxMeterGroups) {
+        vec4 sum = vec4(0.0);
+        for (uint subgroup = 0u; subgroup < gl_NumSubgroups; ++subgroup) {
+            sum += groupLit[subgroup];
+        }
+        ExposureAdoptedWhite(pc.adopted).groups[group] = sum;
+    }
+
+    // At most 256 samples of at most 256 each (255 in the eye's field bins),
+    // so a workgroup's bin fits; the host's stride keeps the frame's total
+    // below 2^32
+    // (world_rt_exposure_stride).
+    ExposureHistogram histogram = ExposureHistogram(pc.histogram);
+    for (uint index = thread; index < kExposureHistogramWords; index += kGroupInvocations) {
+        const uint count = groupHistogram[index];
+        if (count != 0u) {
+            atomicAdd(histogram.bins[index], count);
+        }
+    }
+}

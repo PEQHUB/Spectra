@@ -1,0 +1,1767 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_GOOGLE_include_directive : require
+
+// The present pass (native/src/frame/world_rt_present_pass.h): exposes the
+// frame's radiance into the host ring image the composite tone maps, with the
+// exposure the frame's resolve left in the exposure state, and white balances
+// it. With PsychoVisual's eye on (world_rt_eye.glsl) it can also apply night
+// vision first, and add the glare of the light the display transform cannot
+// show. The glare is a sum of Gaussians, each of a width in degrees and each
+// blurred where it has at least two samples per sigma (psychov-research
+// research/10 §8): the widest on the levels of a pyramid that earlier
+// specializations of this shader build (kStage), the narrowest on the ring's
+// own pixels by the present itself, only where the light it blurs is.
+
+#include "world_rt_exposure.glsl"
+#include "world_rt_eye.glsl"
+
+// Every stage works in 16 x 16 tiles: the blurs read a tile and its apron
+// into shared memory.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+const int kTile = 16;
+
+// The pass a pipeline runs: the present, or a glare pass before it.
+layout(constant_id = 0) const uint kStage = 0u;
+const uint kStagePresent = 0u;
+// Level 0, at half the ring's resolution, from the ring's pixels.
+const uint kStageGlareFirst = 1u;
+// Level `level` from the level below it.
+const uint kStageGlareDown = 2u;
+// The veil at level `level`: its Gaussian of the level, plus the veil above.
+const uint kStageGlareVeil = 3u;
+// The present with the Gaussians under four ring pixels wide, blurred where
+// some excess light lies within their reach.
+const uint kStagePresentNear = 4u;
+// Level 0 and, from the same pixels, night detail's band 0 energy
+// (psychov-research research/audit/H-contrast-csf-night.md).
+const uint kStageGlareFirstDetail = 5u;
+// Night detail: from the coarsest band down, a level's band gain and the
+// change in log luminance summed up to it.
+const uint kStageDetail = 6u;
+// The present with the Gaussians under four ring pixels wide, some of them
+// over 0.4 degrees (a wide field of view on a small ring): each limits the
+// excess or not, and takes the scatter's colour or not, as kNearCore* and
+// kNearTinted* say. kStagePresentNear's are all within 0.4 degrees.
+const uint kStagePresentNearWide = 7u;
+const bool kNearWide = kStage == kStagePresentNearWide;
+// Night detail's chroma level `level` from the level below it.
+const uint kStageChromaDown = 8u;
+// Bright adaptation's grid (brightAdaptationGain): its cells from level 0,
+// one workgroup a cell; then blurred across the cells (level 0) and down
+// them and across the bins (level 1).
+const uint kStageBrightSplat = 9u;
+const uint kStageBrightBlur = 10u;
+// Night detail's decision, one workgroup after the exposure resolve
+// (detailDecide).
+const uint kStageDetailDecide = 11u;
+
+// Unexposed radiance (cd/m^2), finite and nonnegative.
+layout(set = 0, binding = 0, rgba32f) uniform readonly image2D source;
+// The host ring image (present/present_context.h): exposed radiance.
+layout(set = 0, binding = 1, rgba16f) uniform image2D target;
+// Ray Reconstruction's transparency layer, premultiplied, at the source's
+// extent: laid over a bare trace whose overlay went there for Ray
+// Reconstruction, which then did not run.
+layout(set = 0, binding = 7, rgba32f) uniform readonly image2D transparency;
+// The glare pyramid (kWorldRtGlareLevels in world_rt_glare.h), level k's
+// texels at ceil(ring / 2^(k + 1)) and kBorder more each side, in full
+// float, since a sun seen from a cave is some 10^7 ring units. rgb: the
+// excess light in ring units. alpha: the scene's log2 luminance (cd/m^2), for
+// local adaptation.
+const uint kGlareLevels = 10u;
+layout(set = 0, binding = 8, rgba32f) uniform image2D glare[kGlareLevels];
+// The veil at each level: the Gaussians hosted there and at every level above,
+// in ring units.
+layout(set = 0, binding = 9, rgba32f) uniform image2D veil[kGlareLevels];
+// The veil levels again, filtered by the sampler: bilinear upsampling across
+// pyramid levels and level 0's read in the present pass in one fetch each.
+layout(set = 0, binding = 10) uniform sampler2D veilFiltered[kGlareLevels];
+// One texel per tile of the first pass, a block of 32 x 32 ring pixels from
+// 32 b - 2 kBorder each way, from the pass over the block's pixels and the
+// pixel each side: x the largest luminance of their excess light, y the least
+// luminance they show (both ring units). The near and fine veil passes skip
+// the tiles whose veil they show cannot matter.
+layout(set = 0, binding = 11, rgba32f) uniform image2D excessMask;
+// The levels again, as far up as the Gaussians within 0.4 degrees lie
+// (glareCore.y), of the excess light limited at the glare core (coreExcess):
+// what those Gaussians blur on the pyramid. Bounded by the limit, so half
+// floats hold it.
+layout(set = 0, binding = 12, rgba16f) uniform image2D coreLevels[kGlareLevels];
+// Night detail: each level's change to log2 luminance summed down to it (r),
+// and at level 0 band 0's gain (g); and band 0's energy at level 0 (r).
+// Stored like the glare levels.
+layout(set = 0, binding = 13, rgba16f) uniform image2D detailLevels[kGlareLevels];
+layout(set = 0, binding = 14, rgba16f) uniform image2D detailEnergy;
+// Night detail's chroma (H §3, "chroma"): each level's castleCSF opponent
+// chroma, RG and YV of the light as the eye has adapted to it (cd/m^2), a
+// Gaussian pyramid like the log luminance's, stored like the glare levels;
+// and at level 0 band 0's chroma gains.
+layout(set = 0, binding = 16, rg32f) uniform image2D chromaLevels[kGlareLevels];
+layout(set = 0, binding = 17, rg16f) uniform image2D detailChroma;
+// Bright adaptation's bilateral grid (Chen, Paris & Durand 2007, "Real-time
+// edge-aware image processing with the bilateral grid", ACM TOG 26(3):103)
+// over level 0's log luminance: cells of brightAdaptation.z level 0 texels
+// square, and bins of kGridBinStops in log2 display units from kGridLowest,
+// kGridBins of them, stacked down the image (bin b's cell (x, y) at texel
+// (x, b h + y), h the ring's cells down). Each texel holds its pixels'
+// weight times their bin position, and their weight. The splat and the blur
+// down the cells write brightGrid, the blur across writes brightGridAcross.
+layout(set = 0, binding = 19, rg32f) uniform image2D brightGrid;
+layout(set = 0, binding = 20, rg32f) uniform image2D brightGridAcross;
+// The excess light of each ring pixel as the near Gaussians' tile holds it
+// (nearVeil): at kNearHalfScale, limited (coreExcess) where all of them blur
+// the limited excess, red and green as one half pair and blue (and 0) as
+// another. The first pass takes every pixel's excess anyway and stores it for
+// a present with those Gaussians (kNearHeld), whose tiles, overlapping by
+// their aprons, would each take it again.
+layout(set = 0, binding = 21, rg32ui) uniform uimage2D nearHeld;
+// The glare pyramid's levels and bright adaptation's grid again, filtered by
+// the linear clamp-to-edge sampler: bilinear log luminance and bilateral grid
+// reads in one hardware fetch each.
+layout(set = 0, binding = 22) uniform sampler2D glareFiltered[kGlareLevels];
+layout(set = 0, binding = 23) uniform sampler2D brightGridFiltered;
+const int kGridBins = 49;
+const float kGridLowest = -24.0;
+const float kGridBinStops = 1.0;
+
+// PresentPush in native/src/frame/world_rt_present_pass.cpp (216 bytes).
+layout(push_constant) uniform WorldRtPresentPush {
+    uvec2 exposureState;
+    uvec2 sourceExtent;
+    uvec2 targetExtent;
+    // kEyeNightVision, kEyeGlare and kGlareVeilLevels, PsychoVisual's eye, and
+    // kPresentOverlay, to lay the transparency layer over the source.
+    uint flags;
+    // The level a glare pass writes.
+    uint level;
+    // The white balance (linear Rec.709, rows in xyz): CAT16 from the scene
+    // white the settings name to D65 (native/src/material/cie_colour.h). The
+    // first row's w: the light the viewer sees under the picture, the
+    // screen's black and the room's light it sends back (cd/m^2).
+    vec4 whiteBalance[3];
+    // The selected PsychoV the eye works against (eyeDisplay): ring units to
+    // display units, SDR shaping (1 on), its peak in display units, cd/m^2 per
+    // display unit.
+    vec4 display;
+    // A veil pass: its Gaussian's weight and sigma (texels of its level), and
+    // 1 when a veil above it exists; or, with w 1, those of a Gaussian too
+    // wide for the apron, which it adds over the whole level, and 1 when that
+    // blurs the limited excess. The present: the local adaptation's
+    // level, fractional; the number of levels; the weight and sigma (ring
+    // pixels) of a Gaussian under a pixel wide.
+    vec4 glareControl;
+    // The present: the weights and sigmas (ring pixels) of the Gaussians from
+    // one to four pixels wide, blurred separably on the ring.
+    vec4 glareNear;
+    // 1 where the tone mapper fits BT.2020 (HDR10), else 0 (BT.709);
+    // Spectra's PsychoVisual controls: night vision's colour loss and rod
+    // tint strengths, and the luminance below which colour stops fading
+    // (cd/m^2).
+    vec4 eyeControl;
+    // The glare core: its limit in multiples of the display's peak (0 for
+    // none); how many levels from 0 hold only Gaussians within 0.4 degrees;
+    // in a down pass 1 when it filters the limited excess instead. Night
+    // detail's passes use all four for their own (detailPass).
+    vec4 glareCore;
+    // The scatter's colour at 1.6 degrees and wider, gains on linear BT.709
+    // (world_rt_glare_tint), for the Gaussians kGlareTinted and kNearTinted*
+    // name; w the ring's focal length in pixels.
+    vec4 glareTint;
+    // Bright adaptation (brightAdaptationGain): its strength (0 off), the
+    // light it begins at (display units), its grid's cell (level 0 texels
+    // square) and the sigma of the grid's blur (cells).
+    vec4 brightAdaptation;
+    // The selected PsychoV's response to grey (eyeDisplay): its input
+    // anchor's reciprocal, the logit of its weight, its exponent and its
+    // compression's reciprocal.
+    vec4 displayResponse;
+    // The slot's night detail records (DetailRecords); 0 without a pyramid.
+    uvec2 detailRecords;
+} pc;
+
+// The display the eye compares the scene's observer with (world_rt_eye.glsl).
+EyeDisplay eyeDisplay() {
+    EyeDisplay display;
+    display.peak = pc.display.z;
+    display.anchorReciprocal = pc.displayResponse.x;
+    display.logitWeight = pc.displayResponse.y;
+    display.exponent = pc.displayResponse.z;
+    display.compressionReciprocal = pc.displayResponse.w;
+    display.shaping = pc.display.y != 0.0;
+    return display;
+}
+
+const uint kEyeNightVision = 1u;
+const uint kEyeGlare = 2u;
+const uint kPresentOverlay = 4u;
+// The eye's colour adaptation (the exposure state's eyeWhite) in place of the
+// white balance, applied before night vision (audit E §5).
+const uint kEyeColourAdaptation = 16u;
+// Night detail's bands, which the present then applies.
+const uint kEyeNightDetail = 32u;
+// Night detail's dispatch records (world_rt_present_pass.cpp, kDetailRecords),
+// each a VkDispatchIndirectCommand in a uvec4: the first glare pass without
+// night detail, then level k's at kDetailLevelRecord + k, level 0's the first
+// pass with night detail, each level's chroma down and detail pass. The
+// frame's decision (detailDecide) writes them; their z launches a pass or
+// not, and level 0's tells the present whether the passes ran.
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer DetailRecords {
+    uvec4 records[];
+};
+const uint kDetailPlainRecord = 0u;
+const uint kDetailLevelRecord = 1u;
+// Some Gaussian lives on the pyramid, so the present adds veil level 0.
+const uint kGlareVeilLevels = 8u;
+// A veil pass's Gaussian takes the scatter's colour (glareTint), and so do the
+// ring's that kNearTinted* name; those kNearCore* name blur the limited
+// excess (coreExcess), the rest all of it.
+const uint kGlareTinted = 64u;
+const uint kNearTintedA = 128u;
+const uint kNearTintedB = 256u;
+const uint kNearTintedDirect = 512u;
+const uint kNearCoreA = 1024u;
+const uint kNearCoreB = 2048u;
+const uint kNearCoreDirect = 4096u;
+// All of them do: the present is kStagePresentNear, not kNearWide (the host
+// picks its pipeline by these bits).
+const uint kNearCore = kNearCoreA | kNearCoreB | kNearCoreDirect;
+// The first pass stores nearHeld, for a present with the ring's Gaussians.
+const uint kNearHeld = 8192u;
+
+// The ring is RGBA16F: stored radiance stays below its largest finite value.
+const float kMaxStoredRadiance = 65000.0;
+// The floor of the levels' log luminance (cd/m^2): castleCSF's lowest
+// (psychov-research research/audit/H-contrast-csf-night.md §2), so night
+// detail sees contrast down to it; night vision holds its own plateaus far
+// above (0.062 and 0.1 cd/m^2), so black pixels change nothing there.
+const float kLocalAdaptationFloor = 1.0e-6;
+
+// The widest aprons the blurs read around a tile: 3 sigma of the widest ring
+// Gaussian (under 4 pixels), 3.5 sigma of the widest level one (the host
+// keeps it at most 4 texels). Each blur reads only the apron its kernels need.
+const int kNearApron = 12;
+const int kNearSpan = kTile + 2 * kNearApron;
+const int kNearTexels = kNearSpan * kNearSpan;
+const int kNearRows = kNearSpan * kTile;
+const int kVeilApron = 14;
+const int kVeilSpan = kTile + 2 * kVeilApron;
+const int kVeilTexels = kVeilSpan * kVeilSpan;
+const int kVeilRows = kVeilSpan * kTile;
+const int kDirectRadius = 2;
+// Beyond the screen there is no excess light. The filters down to a level
+// spread the screen's at most two texels past its edge, so each level keeps
+// two texels more each side, stored at texel + kBorder, and its veil there
+// too, which the bilinear steps back up read.
+const int kBorder = 2;
+// The ring pixels level 0's tile reads, 2 t0 - 1 to 2 t0 + 32 each way (with
+// night detail 2 t0 - 3 to 2 t0 + 34, for level 0's log luminance one texel
+// past the tile), and the texels of the level below that a down tile reads,
+// 2 t0 - 2 to 2 t0 + 33.
+const bool kFirstDetail = kStage == kStageGlareFirstDetail;
+const int kFirstApron = kFirstDetail ? 3 : 1;
+const int kFirstSpan = 2 * kTile + 2 * kFirstApron;
+const int kFirstTexels = kTile + 2;
+// A first pass's floats a pixel: the excess light and the log luminance, and
+// with night detail its chroma.
+const int kFirstFloats = kFirstDetail ? 6 : 4;
+const int kDownSpan = 2 * kTile + 4;
+
+// One scratch array of 32-bit words for every stage's tile but the near
+// pass's, each specialization sized for its own stage (the present none): a
+// veil pass's tile and row sums (3 floats each); or the four floats of the
+// tile a first or down pass filters, and with night detail its chroma and
+// level 0's log luminance and chroma one texel past the tile; or a chroma down
+// pass's two; or a grid splat's sums for each bin (brightSplat).
+// Night detail: a detail pass's band energies over the tile and an apron of
+// 3.5 sigma (sigma 2 texels), the luminance's and the chroma's (a half pair),
+// band k's and at level 0 band 0's, and their row sums.
+const int kDetailApron = 7;
+const int kDetailSpan = kTile + 2 * kDetailApron;
+const int kDetailScratch = 4 * kDetailSpan * kDetailSpan + 4 * kDetailSpan * kTile;
+const int kVeilScratch = 3 * kVeilTexels + 3 * kVeilRows;
+const int kFirstScratch = kFirstFloats * kFirstSpan * kFirstSpan + (kFirstDetail ? 3 * kFirstTexels * kFirstTexels : 0);
+const int kDownScratch = 4 * kDownSpan * kDownSpan;
+const int kChromaDownScratch = 2 * kDownSpan * kDownSpan;
+const int kScratch = kStage == kStageBrightSplat ? 2 * kGridBins
+    : kStage == kStageDetail ? kDetailScratch
+    : kStage == kStageChromaDown ? kChromaDownScratch
+    : kStage == kStageGlareVeil ? kVeilScratch
+    : kStage == kStageGlareDown ? kDownScratch
+    : kStage == kStageGlareFirst || kFirstDetail ? kFirstScratch : 1;
+shared uint scratch[kScratch];
+// The near pass's own (nearVeil), sized for its two stages alone: its tile of
+// excess light, each texel's half pairs (red and green, blue and 0) as one
+// 64-bit word; and its rows of horizontal sums for its two Gaussians, their
+// red and green pairs as one 64-bit word and their blues as a pair beside. A
+// half warp reads 16 such words without a bank conflict.
+const bool kNearPresent = kStage == kStagePresentNear || kNearWide;
+shared uvec2 nearTile[kNearPresent ? kNearTexels : 1];
+shared uvec2 nearRows[kNearPresent ? kNearRows : 1];
+shared uint nearRowBlues[kNearPresent ? kNearRows : 1];
+// The largest excess any block a tile reaches holds, and the least luminance
+// its pixels show, as float bits (nonnegative floats order as their bits).
+shared uint tileMostExcess;
+shared uint tileLeastShown;
+
+// The near pass keeps excess light in shared memory as halves, scaled so that
+// a sun seen from a cave (some 10^7 ring units) stays finite; a half's 11 bits
+// hold it to 5e-4 of itself.
+const float kNearHalfScale = 1.0 / 4096.0;
+
+float scratchFloat(int at) {
+    return uintBitsToFloat(scratch[at]);
+}
+
+void storeFloat(int at, float value) {
+    scratch[at] = floatBitsToUint(value);
+}
+
+vec3 sourceRadiance(ivec2 sourcePixel) {
+    const vec3 radiance = max(imageLoad(source, sourcePixel).rgb, vec3(0.0));
+    if ((pc.flags & kPresentOverlay) == 0u) {
+        return radiance;
+    }
+    const vec4 layer = imageLoad(transparency, sourcePixel);
+    return radiance * (1.0 - clamp(layer.a, 0.0, 1.0)) + max(layer.rgb, vec3(0.0));
+}
+
+// The radiance a ring pixel shows.
+vec3 shownRadiance(uvec2 pixel) {
+    if (all(equal(pc.sourceExtent, pc.targetExtent))) {
+        return sourceRadiance(ivec2(pixel));
+    }
+    // A trace at another extent, bilinear between the four source pixel
+    // centres around the target pixel's centre, clamped at the edges.
+    const vec2 position = (vec2(pixel) + 0.5) * vec2(pc.sourceExtent) / vec2(pc.targetExtent) - 0.5;
+    const vec2 base = floor(position);
+    const vec2 weight = position - base;
+    const ivec2 last = ivec2(pc.sourceExtent) - 1;
+    const ivec2 low = clamp(ivec2(base), ivec2(0), last);
+    const ivec2 high = clamp(ivec2(base) + 1, ivec2(0), last);
+    return mix(
+        mix(sourceRadiance(low), sourceRadiance(ivec2(high.x, low.y)), weight.x),
+        mix(sourceRadiance(ivec2(low.x, high.y)), sourceRadiance(high), weight.x),
+        weight.y);
+}
+
+// The matrix is signed: a colour near the gamut's edge can leave it, and is
+// clipped at 0 as a camera's would be.
+vec3 whiteBalanced(vec3 exposed) {
+    if ((pc.flags & kEyeColourAdaptation) != 0u) {
+        ExposureState state = ExposureState(pc.exposureState);
+        return max(vec3(dot(state.eyeWhite[0].xyz, exposed), dot(state.eyeWhite[1].xyz, exposed),
+            dot(state.eyeWhite[2].xyz, exposed)), vec3(0.0));
+    }
+    return max(vec3(
+        dot(pc.whiteBalance[0].xyz, exposed),
+        dot(pc.whiteBalance[1].xyz, exposed),
+        dot(pc.whiteBalance[2].xyz, exposed)), vec3(0.0));
+}
+
+// The light night detail's chroma is of: as the eye has adapted to its colour
+// (whiteBalanced's eye matrix), or as it is without the colour adaptation,
+// which the present then balances after night vision.
+vec3 detailColour(vec3 radiance) {
+    return (pc.flags & kEyeColourAdaptation) != 0u ? whiteBalanced(radiance) : radiance;
+}
+
+// Its opponent chroma (castleCSF's RG and YV; world_rt_eye.glsl).
+vec2 opponentChroma(vec3 rgb) {
+    return vec2(dot(kOpponentRG709, rgb), dot(kOpponentYV709, rgb));
+}
+
+// A change of opponent chroma on linear BT.709, A kept; pulled towards the grey
+// of that A until no cone's response is negative, where it would be (H §3).
+vec3 detailChromaApplied(vec3 rgb, vec2 change) {
+    const vec3 changed = rgb + change.x * k709OpponentRG + change.y * k709OpponentYV;
+    const vec3 lms = vec3(dot(kLms709[0], changed), dot(kLms709[1], changed), dot(kLms709[2], changed));
+    if (all(greaterThanEqual(lms, vec3(0.0)))) {
+        return changed;
+    }
+    const float grey = dot(kOpponentA709, changed) / kOpponentWhiteA;
+    if (!(grey > 0.0)) {
+        return vec3(0.0);
+    }
+    const vec3 lmsGrey = grey * kLmsWhite;
+    float t = 1.0;
+    for (int i = 0; i < 3; ++i) {
+        if (lms[i] < 0.0) {
+            t = min(t, lmsGrey[i] / (lmsGrey[i] - lms[i]));
+        }
+    }
+    return vec3(grey) + t * (changed - vec3(grey));
+}
+
+// The excess light the glare's Gaussians within 0.4 degrees scatter: at most
+// the core limit E_s (display units), as E_s E / (E + E_s) of the luminance
+// with the colour kept. Displayed glare stops making a light look brighter
+// near 10x the display's peak and reads as a bright ring around it beyond
+// (Yoshida, Ihrke, Mantiuk & Seidel 2008, APGV), so the near glow ends at the
+// light's own edge (psychov-research research/audit/J-glare-appearance.md
+// §6.2); the wider Gaussians keep all of the excess.
+vec3 coreExcess(vec3 excess) {
+    const float limit = pc.glareCore.x * pc.display.z;
+    if (!(limit > 0.0)) {
+        return excess;
+    }
+    return excess * (limit / (dot(kEyeLuminance709, excess) * pc.display.x + limit));
+}
+
+// The core levels hold the limited excess in units of the limit's luminance
+// (ring units), so no channel exceeds 1 / 0.0722 whatever the light and the
+// display, which their halves hold.
+float coreUnit() {
+    const float limit = pc.glareCore.x * pc.display.z;
+    return limit > 0.0 ? limit / pc.display.x : 1.0;
+}
+
+// A Gaussian's gains: the scatter's colour where `flag` is set, else white.
+vec3 glareGains(uint flag) {
+    return (pc.flags & flag) != 0u ? pc.glareTint.rgb : vec3(1.0);
+}
+
+// A ring position's solid angle over the centre pixel's, cos^3 of its angle
+// from the view axis: a pinhole's pixels off axis span less of the field, so
+// the light of each glares less. The glare's Gaussians are otherwise laid out
+// at the centre's angle a pixel.
+float sourceSolidAngle(vec2 position) {
+    const float focal = pc.glareTint.w;
+    if (!(focal > 0.0)) {
+        return 1.0;
+    }
+    const vec2 offset = position - 0.5 * vec2(pc.targetExtent);
+    const float cosine = focal * inversesqrt(focal * focal + dot(offset, offset));
+    return cosine * cosine * cosine;
+}
+
+ivec2 glareExtent(uint level) {
+    const uint shift = level + 1u;
+    return ivec2((pc.targetExtent + (1u << shift) - 1u) >> shift);
+}
+
+// A level's texels and kBorder more each side.
+ivec2 storedExtent(uint level) {
+    return glareExtent(level) + 2 * kBorder;
+}
+
+bool outsideStored(uint level, ivec2 stored) {
+    return any(lessThan(stored, ivec2(0))) || any(greaterThanEqual(stored, storedExtent(level)));
+}
+
+// Levels by a constant index, so the device need not enable
+// shaderStorageImageArrayDynamicIndexing.
+#define LEVEL_LOAD(images, n) case n: return imageLoad(images[n], texel);
+#define LEVEL_STORE(images, n) case n: imageStore(images[n], texel, value); return;
+
+vec4 glareImageLoad(uint level, ivec2 texel) {
+    switch (int(level)) {
+        LEVEL_LOAD(glare, 0) LEVEL_LOAD(glare, 1) LEVEL_LOAD(glare, 2) LEVEL_LOAD(glare, 3) LEVEL_LOAD(glare, 4)
+        LEVEL_LOAD(glare, 5) LEVEL_LOAD(glare, 6) LEVEL_LOAD(glare, 7) LEVEL_LOAD(glare, 8)
+        default: return imageLoad(glare[9], texel);
+    }
+}
+
+void glareImageStore(uint level, ivec2 texel, vec4 value) {
+    switch (int(level)) {
+        LEVEL_STORE(glare, 0) LEVEL_STORE(glare, 1) LEVEL_STORE(glare, 2) LEVEL_STORE(glare, 3) LEVEL_STORE(glare, 4)
+        LEVEL_STORE(glare, 5) LEVEL_STORE(glare, 6) LEVEL_STORE(glare, 7) LEVEL_STORE(glare, 8)
+        default: imageStore(glare[9], texel, value);
+    }
+}
+
+vec4 veilImageLoad(uint level, ivec2 texel) {
+    switch (int(level)) {
+        LEVEL_LOAD(veil, 0) LEVEL_LOAD(veil, 1) LEVEL_LOAD(veil, 2) LEVEL_LOAD(veil, 3) LEVEL_LOAD(veil, 4)
+        LEVEL_LOAD(veil, 5) LEVEL_LOAD(veil, 6) LEVEL_LOAD(veil, 7) LEVEL_LOAD(veil, 8)
+        default: return imageLoad(veil[9], texel);
+    }
+}
+
+void veilImageStore(uint level, ivec2 texel, vec4 value) {
+    switch (int(level)) {
+        LEVEL_STORE(veil, 0) LEVEL_STORE(veil, 1) LEVEL_STORE(veil, 2) LEVEL_STORE(veil, 3) LEVEL_STORE(veil, 4)
+        LEVEL_STORE(veil, 5) LEVEL_STORE(veil, 6) LEVEL_STORE(veil, 7) LEVEL_STORE(veil, 8)
+        default: imageStore(veil[9], texel, value);
+    }
+}
+
+vec4 coreImageLoad(uint level, ivec2 texel) {
+    switch (int(level)) {
+        LEVEL_LOAD(coreLevels, 0) LEVEL_LOAD(coreLevels, 1) LEVEL_LOAD(coreLevels, 2) LEVEL_LOAD(coreLevels, 3)
+        LEVEL_LOAD(coreLevels, 4) LEVEL_LOAD(coreLevels, 5) LEVEL_LOAD(coreLevels, 6) LEVEL_LOAD(coreLevels, 7)
+        LEVEL_LOAD(coreLevels, 8)
+        default: return imageLoad(coreLevels[9], texel);
+    }
+}
+
+void coreImageStore(uint level, ivec2 texel, vec4 value) {
+    switch (int(level)) {
+        LEVEL_STORE(coreLevels, 0) LEVEL_STORE(coreLevels, 1) LEVEL_STORE(coreLevels, 2) LEVEL_STORE(coreLevels, 3)
+        LEVEL_STORE(coreLevels, 4) LEVEL_STORE(coreLevels, 5) LEVEL_STORE(coreLevels, 6) LEVEL_STORE(coreLevels, 7)
+        LEVEL_STORE(coreLevels, 8)
+        default: imageStore(coreLevels[9], texel, value);
+    }
+}
+
+// A level's texel: past the stored ones no excess light, and the log
+// luminance of the nearest.
+vec4 glareLoad(uint level, ivec2 texel) {
+    const ivec2 stored = texel + kBorder;
+    vec4 value = glareImageLoad(level, clamp(stored, ivec2(0), storedExtent(level) - 1));
+    if (outsideStored(level, stored)) {
+        value.rgb = vec3(0.0);
+    }
+    return value;
+}
+
+vec4 detailImageLoad(uint level, ivec2 texel) {
+    switch (int(level)) {
+        LEVEL_LOAD(detailLevels, 0) LEVEL_LOAD(detailLevels, 1) LEVEL_LOAD(detailLevels, 2)
+        LEVEL_LOAD(detailLevels, 3) LEVEL_LOAD(detailLevels, 4) LEVEL_LOAD(detailLevels, 5)
+        LEVEL_LOAD(detailLevels, 6) LEVEL_LOAD(detailLevels, 7) LEVEL_LOAD(detailLevels, 8)
+        default: return imageLoad(detailLevels[9], texel);
+    }
+}
+
+void detailImageStore(uint level, ivec2 texel, vec4 value) {
+    switch (int(level)) {
+        LEVEL_STORE(detailLevels, 0) LEVEL_STORE(detailLevels, 1) LEVEL_STORE(detailLevels, 2)
+        LEVEL_STORE(detailLevels, 3) LEVEL_STORE(detailLevels, 4) LEVEL_STORE(detailLevels, 5)
+        LEVEL_STORE(detailLevels, 6) LEVEL_STORE(detailLevels, 7) LEVEL_STORE(detailLevels, 8)
+        default: imageStore(detailLevels[9], texel, value);
+    }
+}
+
+vec4 detailEnergyLoad(ivec2 texel) {
+    return imageLoad(detailEnergy, clamp(texel + kBorder, ivec2(0), storedExtent(0u) - 1));
+}
+
+vec4 detailLoad(uint level, ivec2 texel) {
+    return detailImageLoad(level, clamp(texel + kBorder, ivec2(0), storedExtent(level) - 1));
+}
+
+vec4 coreLoad(uint level, ivec2 texel) {
+    const ivec2 stored = texel + kBorder;
+    return outsideStored(level, stored) ? vec4(0.0) : coreImageLoad(level, stored);
+}
+
+// Bilinear at a position given in a level's texels, centres at k + 0.5.
+#define BILINEAR(load)                                                                                      \
+    const vec2 corner = position - 0.5;                                                                     \
+    const vec2 base = floor(corner);                                                                        \
+    const vec2 weight = corner - base;                                                                      \
+    const ivec2 texel = ivec2(base);                                                                        \
+    return mix(mix(load(level, texel), load(level, texel + ivec2(1, 0)), weight.x),                         \
+        mix(load(level, texel + ivec2(0, 1)), load(level, texel + ivec2(1, 1)), weight.x), weight.y);
+
+float glareFilteredAlpha(uint level, vec2 position) {
+    const vec2 uv = (position + float(kBorder)) / vec2(storedExtent(level));
+    switch (int(level)) {
+        case 0: return textureLod(glareFiltered[0], uv, 0.0).a;
+        case 1: return textureLod(glareFiltered[1], uv, 0.0).a;
+        case 2: return textureLod(glareFiltered[2], uv, 0.0).a;
+        case 3: return textureLod(glareFiltered[3], uv, 0.0).a;
+        case 4: return textureLod(glareFiltered[4], uv, 0.0).a;
+        case 5: return textureLod(glareFiltered[5], uv, 0.0).a;
+        case 6: return textureLod(glareFiltered[6], uv, 0.0).a;
+        case 7: return textureLod(glareFiltered[7], uv, 0.0).a;
+        case 8: return textureLod(glareFiltered[8], uv, 0.0).a;
+        default: return textureLod(glareFiltered[9], uv, 0.0).a;
+    }
+}
+
+vec3 veilFilteredSample(uint level, vec2 position) {
+    const vec2 uv = (position + float(kBorder)) / vec2(storedExtent(level));
+    switch (int(level)) {
+        case 0: return textureLod(veilFiltered[0], uv, 0.0).rgb;
+        case 1: return textureLod(veilFiltered[1], uv, 0.0).rgb;
+        case 2: return textureLod(veilFiltered[2], uv, 0.0).rgb;
+        case 3: return textureLod(veilFiltered[3], uv, 0.0).rgb;
+        case 4: return textureLod(veilFiltered[4], uv, 0.0).rgb;
+        case 5: return textureLod(veilFiltered[5], uv, 0.0).rgb;
+        case 6: return textureLod(veilFiltered[6], uv, 0.0).rgb;
+        case 7: return textureLod(veilFiltered[7], uv, 0.0).rgb;
+        case 8: return textureLod(veilFiltered[8], uv, 0.0).rgb;
+        default: return textureLod(veilFiltered[9], uv, 0.0).rgb;
+    }
+}
+
+vec4 detailBilinear(uint level, vec2 position) {
+    BILINEAR(detailLoad)
+}
+
+vec4 chromaImageLoad(uint level, ivec2 texel) {
+    switch (int(level)) {
+        LEVEL_LOAD(chromaLevels, 0) LEVEL_LOAD(chromaLevels, 1) LEVEL_LOAD(chromaLevels, 2)
+        LEVEL_LOAD(chromaLevels, 3) LEVEL_LOAD(chromaLevels, 4) LEVEL_LOAD(chromaLevels, 5)
+        LEVEL_LOAD(chromaLevels, 6) LEVEL_LOAD(chromaLevels, 7) LEVEL_LOAD(chromaLevels, 8)
+        default: return imageLoad(chromaLevels[9], texel);
+    }
+}
+
+void chromaImageStore(uint level, ivec2 texel, vec4 value) {
+    switch (int(level)) {
+        LEVEL_STORE(chromaLevels, 0) LEVEL_STORE(chromaLevels, 1) LEVEL_STORE(chromaLevels, 2)
+        LEVEL_STORE(chromaLevels, 3) LEVEL_STORE(chromaLevels, 4) LEVEL_STORE(chromaLevels, 5)
+        LEVEL_STORE(chromaLevels, 6) LEVEL_STORE(chromaLevels, 7) LEVEL_STORE(chromaLevels, 8)
+        default: imageStore(chromaLevels[9], texel, value);
+    }
+}
+
+// A chroma level's texel, the nearest stored one past them, as the log
+// luminance's.
+vec4 chromaLoad(uint level, ivec2 texel) {
+    return chromaImageLoad(level, clamp(texel + kBorder, ivec2(0), storedExtent(level) - 1));
+}
+
+vec4 chromaBilinear(uint level, vec2 position) {
+    BILINEAR(chromaLoad)
+}
+
+// Band 0's chroma gains at level 0 (`level` 0), as the levels are stored.
+vec4 detailChromaLoad(uint level, ivec2 texel) {
+    return imageLoad(detailChroma, clamp(texel + kBorder, ivec2(0), storedExtent(0u) - 1));
+}
+
+vec4 detailChromaBilinear(uint level, vec2 position) {
+    BILINEAR(detailChromaLoad)
+}
+
+// A Gaussian of `sigma` sampled at whole offsets up to `radius`: its taps
+// g(o) = exp(-o^2 / (2 sigma^2)) come by g(o + 1) = g(o) q(o),
+// q(o + 1) = q(o) c, with q(0) = exp(-1 / (2 sigma^2)) and c = exp(-1 /
+// sigma^2), so a blur needs no exp per tap; `norm` scales their sum to 1.
+struct Gaussian {
+    float tap;
+    float ratio;
+    float step;
+    float norm;
+};
+
+Gaussian gaussianTaps(float sigma, int radius) {
+    const float inverse = 1.0 / max(sigma * sigma, 1.0e-6);
+    const float step = exp(-inverse);
+    float ratio = exp(-0.5 * inverse);
+    float tap = 1.0;
+    float total = 1.0;
+    for (int offset = 1; offset <= radius; ++offset) {
+        tap *= ratio;
+        ratio *= step;
+        total += 2.0 * tap;
+    }
+    return Gaussian(1.0, exp(-0.5 * inverse), step, 1.0 / total);
+}
+
+// The next tap out (unnormalised), moving the walk along to it.
+float nextTap(inout Gaussian gaussian) {
+    gaussian.tap *= gaussian.ratio;
+    gaussian.ratio *= gaussian.step;
+    return gaussian.tap;
+}
+
+int kernelRadius(float sigma, float reach, int apron) {
+    return sigma > 0.0 ? min(int(ceil(reach * sigma)), apron) : 0;
+}
+
+// The largest excess luminance the blocks holding ring pixels p0 to p1 hold
+// (0 for none); block b starts at ring pixel 32 b - 2 kBorder. Every
+// invocation of the workgroup takes part; each reads a block.
+float reachedExcess(ivec2 p0, ivec2 p1) {
+    const int index = int(gl_LocalInvocationIndex);
+    if (index == 0) {
+        tileMostExcess = 0u;
+    }
+    barrier();
+    const ivec2 last = imageSize(excessMask) - 1;
+    // >> of a signed int rounds down, as the blocks need.
+    const ivec2 first = clamp((p0 + 2 * kBorder) >> 5, ivec2(0), last);
+    const ivec2 count = clamp((p1 + 2 * kBorder) >> 5, ivec2(0), last) - first + 1;
+    for (int at = index; at < count.x * count.y; at += kTile * kTile) {
+        const float excess = imageLoad(excessMask, first + ivec2(at % count.x, at / count.x)).x;
+        if (excess > 0.0) {
+            atomicMax(tileMostExcess, floatBitsToUint(excess));
+        }
+    }
+    barrier();
+    return uintBitsToFloat(tileMostExcess);
+}
+
+// Where ring pixel 2 t0 - 1 + p's four floats lie in a first pass's shared
+// memory.
+int firstAt(ivec2 p) {
+    return kFirstFloats * ((p.y + kFirstApron - 1) * kFirstSpan + p.x + kFirstApron - 1);
+}
+
+// Level 0's log2 luminance and chroma at texel t0 + t, from the tile's pixels.
+vec3 firstLevelZero(ivec2 t) {
+    const float taps[4] = float[](0.125, 0.375, 0.375, 0.125);
+    vec3 sum = vec3(0.0);
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            const int at = firstAt(2 * t + ivec2(x, y));
+            sum += taps[x] * taps[y] * vec3(scratchFloat(at + 3), scratchFloat(at + 4), scratchFloat(at + 5));
+        }
+    }
+    return sum;
+}
+
+// Night detail's band 0 energies at level 0: the [1 3 3 1]/8 filter, each
+// way, over ring pixels 2t - 1 to 2t + 2, of (beta_0 b_0)^2 with b_0 = l -
+// E(G_1), G_1 level 0's log2 luminance, and of the chroma's (beta_0 b / A)^2,
+// b its band C - E(G_1) in cone contrast over the local achromatic mean A =
+// 1.051 2^E(G_1) (H §3); level 0, which the tile's pixels give one texel past
+// the tile. Every thread of the workgroup comes here.
+void glareFirstDetail(ivec2 local, ivec2 texel, bool outside, vec3 levelZero) {
+    const int index = int(gl_LocalInvocationIndex);
+    const int texelsAt = kFirstFloats * kFirstSpan * kFirstSpan;
+    const int own = texelsAt + 3 * ((local.y + 1) * kFirstTexels + local.x + 1);
+    storeFloat(own, levelZero.x);
+    storeFloat(own + 1, levelZero.y);
+    storeFloat(own + 2, levelZero.z);
+    if (index < 4 * (kTile + 1)) {
+        // The ring of texels about the tile, a side of kTile + 1 each.
+        const int along = index % (kTile + 1);
+        const int side = index / (kTile + 1);
+        const ivec2 t = side == 0 ? ivec2(along - 1, -1)
+            : side == 1 ? ivec2(kTile, along - 1)
+            : side == 2 ? ivec2(kTile - along, kTile)
+            : ivec2(-1, kTile - along);
+        const vec3 ring = firstLevelZero(t);
+        const int at = texelsAt + 3 * ((t.y + 1) * kFirstTexels + t.x + 1);
+        storeFloat(at, ring.x);
+        storeFloat(at + 1, ring.y);
+        storeFloat(at + 2, ring.z);
+    }
+    barrier();
+    if (outside) {
+        return;
+    }
+    // Level 0 at texels t - 1 to t + 1, each way.
+    vec3 g[9];
+    for (int j = 0; j < 3; ++j) {
+        for (int i = 0; i < 3; ++i) {
+            const int at = texelsAt + 3 * ((local.y + j) * kFirstTexels + local.x + i);
+            g[3 * j + i] = vec3(scratchFloat(at), scratchFloat(at + 1), scratchFloat(at + 2));
+        }
+    }
+    const float taps[4] = float[](0.125, 0.375, 0.375, 0.125);
+    const float beta = pc.glareControl.y;
+    vec3 energy = vec3(0.0);
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            // Pixel 2t - 1 + x's centre lies at level 0's t - 0.75 + x / 2:
+            // between texels t - 1 + x / 2 and the next, a quarter or three
+            // quarters of the way.
+            const int at = 3 * (y >> 1) + (x >> 1);
+            const vec2 weight = vec2((x & 1) == 0 ? 0.25 : 0.75, (y & 1) == 0 ? 0.25 : 0.75);
+            const vec3 g1 = mix(mix(g[at], g[at + 1], weight.x), mix(g[at + 3], g[at + 4], weight.x), weight.y);
+            const int pixel = firstAt(2 * local + ivec2(x, y));
+            const float band = beta * (scratchFloat(pixel + 3) - g1.x);
+            const vec2 chroma = beta * (vec2(scratchFloat(pixel + 4), scratchFloat(pixel + 5)) - g1.yz)
+                / (kOpponentWhiteA * exp2(g1.x));
+            energy += taps[x] * taps[y] * vec3(band * band, chroma * chroma);
+        }
+    }
+    imageStore(detailEnergy, texel + kBorder, vec4(min(energy, vec3(65000.0)), 0.0));
+}
+
+// Level 0's texel t is the [1 3 3 1]/8 filter, each way, over ring pixels
+// 2t - 1 to 2t + 2 (centre 2t + 0.5): of the excess light (none beyond the
+// screen), and of log2 luminance (the nearest pixel's beyond it). The tile's
+// pixels are read once, into shared memory; the most excess light among them
+// and the least light they show go to the mask, one block per tile, and the
+// excess of the tile's own pixels to nearHeld. With night detail the tile
+// reads two pixels more each side, for their log2 luminance alone.
+void glareFirst(ivec2 tileOrigin, ivec2 local, float exposure) {
+    const int index = int(gl_LocalInvocationIndex);
+    if (index == 0) {
+        tileMostExcess = 0u;
+        tileLeastShown = floatBitsToUint(kMaxStoredRadiance);
+    }
+    barrier();
+    const ivec2 pixelOrigin = 2 * tileOrigin - kFirstApron;
+    float mostExcess = 0.0;
+    float leastShown = kMaxStoredRadiance;
+    for (int at = index; at < kFirstSpan * kFirstSpan; at += kTile * kTile) {
+        const ivec2 offset = ivec2(at % kFirstSpan, at / kFirstSpan);
+        const ivec2 wanted = pixelOrigin + offset;
+        const ivec2 pixel = clamp(wanted, ivec2(0), ivec2(pc.targetExtent) - 1);
+        const vec3 radiance = shownRadiance(uvec2(pixel));
+        const vec3 shown = whiteBalanced(radiance * exposure);
+        // Level 0's texels filter pixels 2 t0 - 1 to 2 t0 + 32.
+        const ivec2 filterOffset = offset - (kFirstApron - 1);
+        const bool filtered = !kFirstDetail
+            || (all(greaterThanEqual(filterOffset, ivec2(0))) && all(lessThan(filterOffset, ivec2(2 * kTile + 2))));
+        const vec3 excess = filtered && (pc.flags & kEyeGlare) != 0u && all(equal(pixel, wanted))
+            ? glareExcess(shown, pc.display.x, eyeDisplay())
+            : vec3(0.0);
+        mostExcess = max(mostExcess, dot(kEyeLuminance709, excess));
+        leastShown = filtered ? min(leastShown, dot(kEyeLuminance709, shown)) : leastShown;
+        storeFloat(kFirstFloats * at, excess.r);
+        storeFloat(kFirstFloats * at + 1, excess.g);
+        storeFloat(kFirstFloats * at + 2, excess.b);
+        storeFloat(kFirstFloats * at + 3, log2(max(dot(kEyeLuminance709, radiance), kLocalAdaptationFloor)));
+        if (kFirstDetail) {
+            const vec2 chroma = opponentChroma(detailColour(radiance));
+            storeFloat(kFirstFloats * at + 4, chroma.x);
+            storeFloat(kFirstFloats * at + 5, chroma.y);
+        }
+        // Pixels 2 t0 to 2 t0 + 31 are the tile's own, and each ring pixel is
+        // one tile's: their excess as the near Gaussians' tile holds it
+        // (nearVeil), limited where the present is kStagePresentNear.
+        const ivec2 own = offset - kFirstApron;
+        if ((pc.flags & kNearHeld) != 0u && all(equal(pixel, wanted)) && all(greaterThanEqual(own, ivec2(0)))
+            && all(lessThan(own, ivec2(2 * kTile)))) {
+            const bool limited = (pc.flags & kNearCore) == kNearCore;
+            const vec3 held = min((limited ? coreExcess(excess) : excess) * kNearHalfScale, vec3(65000.0));
+            imageStore(nearHeld, pixel, uvec4(packHalf2x16(held.rg), packHalf2x16(vec2(held.b, 0.0)), 0u, 0u));
+        }
+    }
+    atomicMax(tileMostExcess, floatBitsToUint(max(mostExcess, 0.0)));
+    atomicMin(tileLeastShown, floatBitsToUint(max(leastShown, 0.0)));
+    barrier();
+    if (index == 0) {
+        imageStore(excessMask, ivec2(gl_WorkGroupID.xy),
+            vec4(uintBitsToFloat(tileMostExcess), uintBitsToFloat(tileLeastShown), 0.0, 0.0));
+    }
+    const ivec2 texel = tileOrigin + local;
+    const bool outside = outsideStored(0u, texel + kBorder);
+    if (outside && !kFirstDetail) {
+        return;
+    }
+    const float taps[4] = float[](0.125, 0.375, 0.375, 0.125);
+    const bool core = pc.glareCore.y > 0.0;
+    vec4 sum = vec4(0.0);
+    vec3 coreSum = vec3(0.0);
+    vec2 chromaSum = vec2(0.0);
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            const int at = firstAt(2 * local + ivec2(x, y));
+            const vec4 value = vec4(scratchFloat(at), scratchFloat(at + 1), scratchFloat(at + 2), scratchFloat(at + 3));
+            sum += taps[x] * taps[y] * value;
+            if (core) {
+                coreSum += taps[x] * taps[y] * coreExcess(value.rgb);
+            }
+            if (kFirstDetail) {
+                chromaSum += taps[x] * taps[y] * vec2(scratchFloat(at + 4), scratchFloat(at + 5));
+            }
+        }
+    }
+    if (!outside) {
+        // The excess at its source's solid angle, at the texel's centre (it
+        // changes by under 1e-3 across the texel's pixels); not the log
+        // luminance.
+        const float solidAngle = sourceSolidAngle(2.0 * (vec2(texel) + 0.5));
+        glareImageStore(0u, texel + kBorder, vec4(solidAngle * sum.rgb, sum.a));
+        if (core) {
+            coreImageStore(0u, texel + kBorder, vec4(solidAngle * coreSum / coreUnit(), 0.0));
+        }
+        if (kFirstDetail) {
+            chromaImageStore(0u, texel + kBorder, vec4(chromaSum, 0.0, 0.0));
+        }
+    }
+    if (kFirstDetail) {
+        glareFirstDetail(local, texel, outside, vec3(sum.a, chromaSum));
+    }
+}
+
+// Level k's texel t is the [1 5 10 10 5 1]/32 filter, each way, over level
+// k - 1's texels 2t - 2 to 2t + 3 (centre 2t + 0.5), both channels, of the
+// excess light or of the limited excess (glareCore.z). The tile's texels
+// below are read once, into shared memory.
+void glareDown(ivec2 tileOrigin, ivec2 local) {
+    const ivec2 below = 2 * tileOrigin - 2;
+    const bool core = pc.glareCore.z > 0.0;
+    for (int at = int(gl_LocalInvocationIndex); at < kDownSpan * kDownSpan; at += kTile * kTile) {
+        const ivec2 texel = below + ivec2(at % kDownSpan, at / kDownSpan);
+        const vec4 value = core ? coreLoad(pc.level - 1u, texel) : glareLoad(pc.level - 1u, texel);
+        storeFloat(4 * at, value.r);
+        storeFloat(4 * at + 1, value.g);
+        storeFloat(4 * at + 2, value.b);
+        storeFloat(4 * at + 3, value.a);
+    }
+    barrier();
+    const ivec2 texel = tileOrigin + local;
+    if (outsideStored(pc.level, texel + kBorder)) {
+        return;
+    }
+    const float taps[6] = float[](1.0 / 32.0, 5.0 / 32.0, 10.0 / 32.0, 10.0 / 32.0, 5.0 / 32.0, 1.0 / 32.0);
+    vec4 sum = vec4(0.0);
+    for (int y = 0; y < 6; ++y) {
+        for (int x = 0; x < 6; ++x) {
+            const int at = 4 * ((2 * local.y + y) * kDownSpan + 2 * local.x + x);
+            sum += taps[x] * taps[y]
+                * vec4(scratchFloat(at), scratchFloat(at + 1), scratchFloat(at + 2), scratchFloat(at + 3));
+        }
+    }
+    if (core) {
+        coreImageStore(pc.level, texel + kBorder, sum);
+    } else {
+        glareImageStore(pc.level, texel + kBorder, sum);
+    }
+}
+
+// The veil at a level: V_k = w G * D_k + bilinear(V_(k+1)), the Gaussian of
+// sigma s (texels) sampled out to 3.5 s, separably, over the tile and its
+// apron. The host sets s so that the pyramid's own filters, down to this level
+// and back up to the ring, and the Gaussian make the component's width
+// (world_rt_present_pass.cpp, world_rt_glare_plan). The levels below
+// glareCore.y blur the limited excess (coreExcess). On the three finest
+// levels a tile that no excess light reaches, as the mask shows, has none of
+// the Gaussian: level k's texel t sums ring pixels 2^(k+1) t + 3 - 2^(k+2)
+// to 2^(k+1) t + 3 2^(k+1) - 4, the reach of its filters down from level 0's
+// 2t - 1 to 2t + 2.
+// A Gaussian too wide for the apron (glareControl.w 1), only on the top level,
+// which is small (its shorter side at most 12 texels with the border): summed
+// directly over all of the level's stored texels, past which the excess is
+// zero, and added to the veil the passes before left there.
+void glareWideVeil(ivec2 texel) {
+    const ivec2 stored = texel + kBorder;
+    if (outsideStored(pc.level, stored)) {
+        return;
+    }
+    const ivec2 extent = storedExtent(pc.level);
+    const float sigma = pc.glareControl.y;
+    const bool core = pc.glareControl.z > 0.0;
+    const float falloff = -0.5 / (sigma * sigma);
+    vec3 sum = vec3(0.0);
+    for (int y = 0; y < extent.y; ++y) {
+        const float dy = float(y - stored.y);
+        for (int x = 0; x < extent.x; ++x) {
+            const float dx = float(x - stored.x);
+            const ivec2 at = ivec2(x, y);
+            sum += exp(falloff * (dx * dx + dy * dy)) * (core ? coreImageLoad(pc.level, at).rgb
+                : glareImageLoad(pc.level, at).rgb);
+        }
+    }
+    // A Gaussian over a texel wide sums to 2 pi sigma^2 at whole texels.
+    veilImageStore(pc.level, stored, veilImageLoad(pc.level, stored) + vec4(pc.glareControl.x
+        * glareGains(kGlareTinted) * sum * ((core ? coreUnit() : 1.0) / (2.0 * kEyePi * sigma * sigma)), 0.0));
+}
+
+// The CIE function's constant term (glareControl.y 0): the same veil over the
+// whole field, its weight times all the excess. The workgroup sums the
+// pyramid's top level, which the last level's descriptor always holds (the
+// levels a pyramid lacks repeat its top), once into shared memory; the weight
+// counts each of its texels as the ring pixels it stands for.
+void glareConstantVeil(ivec2 texel) {
+    const int index = int(gl_LocalInvocationIndex);
+    const ivec2 extent = imageSize(glare[kGlareLevels - 1u]);
+    vec3 partial = vec3(0.0);
+    for (int at = index; at < extent.x * extent.y; at += kTile * kTile) {
+        partial += imageLoad(glare[kGlareLevels - 1u], ivec2(at % extent.x, at / extent.x)).rgb;
+    }
+    storeFloat(3 * index, partial.r);
+    storeFloat(3 * index + 1, partial.g);
+    storeFloat(3 * index + 2, partial.b);
+    barrier();
+    const ivec2 stored = texel + kBorder;
+    if (outsideStored(pc.level, stored)) {
+        return;
+    }
+    vec3 sum = vec3(0.0);
+    for (int at = 0; at < kTile * kTile; ++at) {
+        sum += vec3(scratchFloat(3 * at), scratchFloat(3 * at + 1), scratchFloat(3 * at + 2));
+    }
+    veilImageStore(pc.level, stored,
+        veilImageLoad(pc.level, stored) + vec4(pc.glareControl.x * glareGains(kGlareTinted) * sum, 0.0));
+}
+
+void glareVeil(ivec2 tileOrigin, ivec2 local) {
+    if (pc.glareControl.w > 0.0) {
+        if (pc.glareControl.y > 0.0) {
+            glareWideVeil(tileOrigin + local);
+        } else {
+            glareConstantVeil(tileOrigin + local);
+        }
+        return;
+    }
+    const int rowsAt = 3 * kVeilTexels;
+    const float weight = pc.glareControl.x;
+    const float sigma = pc.glareControl.y;
+    const int radius = kernelRadius(sigma, 3.5, kVeilApron);
+    const int span = kTile + 2 * radius;
+    const int texels = span * span;
+    const int rows = span * kTile;
+    const ivec2 texel = tileOrigin + local;
+    bool blurred = weight > 0.0;
+    if (pc.level <= 2u && blurred) {
+        const int step = 2 << pc.level;
+        blurred = reachedExcess(step * (tileOrigin - radius) + 3 - 2 * step,
+            step * (tileOrigin + kTile - 1 + radius) + 3 * step - 4) > 0.0;
+    }
+    vec3 sum = vec3(0.0);
+    const bool core = float(pc.level) < pc.glareCore.y;
+    if (blurred) {
+        for (int y = local.y; y < span; y += kTile) {
+            for (int x = local.x; x < span; x += kTile) {
+                const int at = y * span + x;
+                const ivec2 at2 = tileOrigin - radius + ivec2(x, y);
+                const vec3 excess = core ? coreLoad(pc.level, at2).rgb : glareLoad(pc.level, at2).rgb;
+                storeFloat(at, excess.r);
+                storeFloat(texels + at, excess.g);
+                storeFloat(2 * texels + at, excess.b);
+            }
+        }
+        barrier();
+        const Gaussian taps = gaussianTaps(sigma, radius);
+        for (int row = local.y; row < span; row += kTile) {
+            const int at = row * kTile + local.x;
+            const int centre = row * span + radius + local.x;
+            Gaussian walk = taps;
+            vec3 rowSum = vec3(scratchFloat(centre), scratchFloat(texels + centre), scratchFloat(2 * texels + centre));
+            for (int offset = 1; offset <= radius; ++offset) {
+                const float tap = nextTap(walk);
+                rowSum += tap * vec3(scratchFloat(centre - offset) + scratchFloat(centre + offset),
+                    scratchFloat(texels + centre - offset) + scratchFloat(texels + centre + offset),
+                    scratchFloat(2 * texels + centre - offset) + scratchFloat(2 * texels + centre + offset));
+            }
+            storeFloat(rowsAt + at, rowSum.r);
+            storeFloat(rowsAt + rows + at, rowSum.g);
+            storeFloat(rowsAt + 2 * rows + at, rowSum.b);
+        }
+        barrier();
+        const int centre = (local.y + radius) * kTile + local.x;
+        Gaussian walk = taps;
+        sum = vec3(scratchFloat(rowsAt + centre), scratchFloat(rowsAt + rows + centre),
+            scratchFloat(rowsAt + 2 * rows + centre));
+        for (int offset = 1; offset <= radius; ++offset) {
+            const float tap = nextTap(walk);
+            const int below = centre - offset * kTile;
+            const int above = centre + offset * kTile;
+            sum += tap * vec3(scratchFloat(rowsAt + below) + scratchFloat(rowsAt + above),
+                scratchFloat(rowsAt + rows + below) + scratchFloat(rowsAt + rows + above),
+                scratchFloat(rowsAt + 2 * rows + below) + scratchFloat(rowsAt + 2 * rows + above));
+        }
+        sum *= taps.norm * taps.norm * (core ? coreUnit() : 1.0);
+    }
+    if (outsideStored(pc.level, texel + kBorder)) {
+        return;
+    }
+    vec3 above = vec3(0.0);
+    if (pc.glareControl.z > 0.0) {
+        above = veilFilteredSample(pc.level + 1u, 0.5 * (vec2(texel) + 0.5));
+    }
+    veilImageStore(pc.level, texel + kBorder, vec4(weight * glareGains(kGlareTinted) * sum + above, 0.0));
+}
+
+// Half pairs of the scratch memory (night detail's chroma).
+vec2 scratchPair(int at) {
+    return unpackHalf2x16(scratch[at]);
+}
+
+void storePair(int at, vec2 value) {
+    scratch[at] = packHalf2x16(value);
+}
+
+// The Gaussians narrower than four ring pixels, which the pyramid cannot hold
+// at two samples per sigma: the limited excess of the tile and its apron (all
+// of them lie within 0.4 degrees, world_rt_glare.h), as the first pass held
+// it (nearHeld), blurred separably for the two from one to four pixels wide
+// (out to 3 sigma), and directly for one under a pixel wide (out to two
+// pixels). Every invocation of the workgroup takes part; it returns the veil
+// at its pixel.
+// A texel of the near Gaussians' tile, held at kNearHalfScale.
+vec3 nearTexel(int at) {
+    const uvec2 held = nearTile[at];
+    return vec3(unpackHalf2x16(held.x), unpackHalf2x16(held.y).x);
+}
+
+// The limited excess (coreExcess) of excess held at kNearHalfScale.
+vec3 nearLimited(vec3 held) {
+    return coreExcess(held * (1.0 / kNearHalfScale)) * kNearHalfScale;
+}
+
+// A ring pixel's texel of the tile, as the first pass held it (nearHeld);
+// none beyond the screen.
+uvec2 nearHeldLoad(ivec2 pixel) {
+    if (any(lessThan(pixel, ivec2(0))) || any(greaterThanEqual(pixel, ivec2(pc.targetExtent)))) {
+        return uvec2(0u);
+    }
+    return imageLoad(nearHeld, pixel).xy;
+}
+
+vec3 nearVeil(ivec2 tileOrigin, ivec2 local) {
+    const float sigmaA = pc.glareNear.y;
+    const float sigmaB = pc.glareNear.w;
+    const float sigmaDirect = pc.glareControl.w;
+    const int radiusA = kernelRadius(sigmaA, 3.0, kNearApron);
+    const int radiusB = kernelRadius(sigmaB, 3.0, kNearApron);
+    const int radiusDirect = sigmaDirect > 0.0 ? kDirectRadius : 0;
+    const int apron = max(max(radiusA, radiusB), radiusDirect);
+    // This veil is at most its weights times the largest excess within reach.
+    // Where that is under 2^-10 of the least luminance the blocks holding the
+    // tile show (one or two each way), it changes no pixel by more than a
+    // tenth of a percent, below a 10-bit code, and the tile skips it.
+    const float reached = reachedExcess(tileOrigin - apron, tileOrigin + kTile - 1 + apron);
+    const ivec2 lastBlock = imageSize(excessMask) - 1;
+    const ivec2 low = min((tileOrigin + 2 * kBorder) >> 5, lastBlock);
+    const ivec2 high = min((tileOrigin + kTile - 1 + 2 * kBorder) >> 5, lastBlock);
+    const float leastShown = min(
+        min(imageLoad(excessMask, low).y, imageLoad(excessMask, ivec2(high.x, low.y)).y),
+        min(imageLoad(excessMask, ivec2(low.x, high.y)).y, imageLoad(excessMask, high).y));
+    if (!((pc.glareNear.x + pc.glareNear.z + pc.glareControl.z) * reached > leastShown * (1.0 / 1024.0))) {
+        return vec3(0.0);
+    }
+    const int span = kTile + 2 * apron;
+    // The tile holds the limited excess when every Gaussian here blurs it;
+    // else (kNearWide) all of it, which those that blur the limited excess
+    // limit tap by tap.
+    const bool coreA = !kNearWide || (pc.flags & kNearCoreA) != 0u;
+    const bool coreB = !kNearWide || (pc.flags & kNearCoreB) != 0u;
+    const bool coreDirect = !kNearWide || (pc.flags & kNearCoreDirect) != 0u;
+    const bool limited = !kNearWide;
+    // The tile and its apron by rows and columns, kTile apart, so no texel's
+    // place takes a division by the span.
+    for (int y = local.y; y < span; y += kTile) {
+        for (int x = local.x; x < span; x += kTile) {
+            nearTile[y * span + x] = nearHeldLoad(tileOrigin - apron + ivec2(x, y));
+        }
+    }
+    barrier();
+    const Gaussian tapsA = gaussianTaps(sigmaA, radiusA);
+    const Gaussian tapsB = gaussianTaps(sigmaB, radiusB);
+    // Row r's sums at the tile's column c are record r kTile + c: each
+    // invocation takes its own column, every kTile-th row.
+    for (int row = local.y; row < span; row += kTile) {
+        const int centre = row * span + apron + local.x;
+        const vec3 middle = nearTexel(centre);
+        const vec3 middleLimited = limited ? middle : nearLimited(middle);
+        vec3 rowA = coreA ? middleLimited : middle;
+        vec3 rowB = coreB ? middleLimited : middle;
+        Gaussian walkA = tapsA;
+        Gaussian walkB = tapsB;
+        for (int offset = 1; offset <= apron; ++offset) {
+            const vec3 left = nearTexel(centre - offset);
+            const vec3 right = nearTexel(centre + offset);
+            const vec3 pair = left + right;
+            const vec3 pairLimited = limited ? pair : nearLimited(left) + nearLimited(right);
+            if (offset <= radiusA) {
+                rowA += nextTap(walkA) * (coreA ? pairLimited : pair);
+            }
+            if (offset <= radiusB) {
+                rowB += nextTap(walkB) * (coreB ? pairLimited : pair);
+            }
+        }
+        rowA *= tapsA.norm;
+        rowB *= tapsB.norm;
+        const int at = row * kTile + local.x;
+        nearRows[at] = uvec2(packHalf2x16(rowA.rg), packHalf2x16(rowB.rg));
+        nearRowBlues[at] = packHalf2x16(vec2(rowA.b, rowB.b));
+    }
+    barrier();
+    const int centre = (local.y + apron) * kTile + local.x;
+    const uvec2 middleRow = nearRows[centre];
+    const vec2 middleBlues = unpackHalf2x16(nearRowBlues[centre]);
+    vec3 sumA = vec3(unpackHalf2x16(middleRow.x), middleBlues.x);
+    vec3 sumB = vec3(unpackHalf2x16(middleRow.y), middleBlues.y);
+    Gaussian walkA = tapsA;
+    Gaussian walkB = tapsB;
+    for (int offset = 1; offset <= apron; ++offset) {
+        const int below = centre - offset * kTile;
+        const int above = centre + offset * kTile;
+        const uvec2 rowBelow = nearRows[below];
+        const uvec2 rowAbove = nearRows[above];
+        const vec2 blues = unpackHalf2x16(nearRowBlues[below]) + unpackHalf2x16(nearRowBlues[above]);
+        if (offset <= radiusA) {
+            sumA += nextTap(walkA) * vec3(unpackHalf2x16(rowBelow.x) + unpackHalf2x16(rowAbove.x), blues.x);
+        }
+        if (offset <= radiusB) {
+            sumB += nextTap(walkB) * vec3(unpackHalf2x16(rowBelow.y) + unpackHalf2x16(rowAbove.y), blues.y);
+        }
+    }
+    sumA *= tapsA.norm;
+    sumB *= tapsB.norm;
+    vec3 direct = vec3(0.0);
+    if (radiusDirect > 0) {
+        const Gaussian tapsDirect = gaussianTaps(sigmaDirect, radiusDirect);
+        float weightsY[kDirectRadius + 1];
+        Gaussian walk = tapsDirect;
+        weightsY[0] = tapsDirect.norm;
+        for (int offset = 1; offset <= kDirectRadius; ++offset) {
+            weightsY[offset] = nextTap(walk) * tapsDirect.norm;
+        }
+        for (int y = -kDirectRadius; y <= kDirectRadius; ++y) {
+            for (int x = -kDirectRadius; x <= kDirectRadius; ++x) {
+                const vec3 held = nearTexel((local.y + apron + y) * span + local.x + apron + x);
+                direct += weightsY[abs(x)] * weightsY[abs(y)] * (coreDirect && !limited ? nearLimited(held) : held);
+            }
+        }
+    }
+    if (!kNearWide) {
+        return (pc.glareNear.x * sumA + pc.glareNear.z * sumB + pc.glareControl.z * direct) / kNearHalfScale;
+    }
+    return (pc.glareNear.x * glareGains(kNearTintedA) * sumA + pc.glareNear.z * glareGains(kNearTintedB) * sumB
+        + pc.glareControl.z * glareGains(kNearTintedDirect) * direct) / kNearHalfScale;
+}
+
+// The scene's local mean luminance (cd/m^2): the exp of a Gaussian of log
+// luminance, between the two pyramid levels nearest its width (`place`,
+// fractional, of `levels` levels).
+float localMean(vec2 centre, float place, float levels) {
+    const float top = levels - 1.0;
+    const float at = clamp(place, 0.0, top);
+    const uint lower = uint(at);
+    const uint upper = min(lower + 1u, uint(top));
+    return exp2(mix(glareFilteredAlpha(lower, centre / float(1u << (lower + 1u))),
+        glareFilteredAlpha(upper, centre / float(1u << (upper + 1u))), at - float(lower)));
+}
+
+// Night detail (psychov-research research/audit/H-contrast-csf-night.md §3). The
+// glare levels' log luminance l is a Gaussian pyramid G_1, G_2, ... (level k
+// holds G_(k+1)); its bands are b_0 = l - E(G_1) on the ring and b_k = G_k -
+// E(G_(k+1)) on level k - 1, E the bilinear step up. Each band's contrast at a
+// texel is log10(2) sqrt(2 g_2 * (beta_k b_k)^2), g_2 a Gaussian of 2 of its
+// texels and beta_k its calibration: for these filters band k peaks at nu_k =
+// 0.494, 0.121, 0.0539, 0.0264, 0.0130 cycles per ring pixel with beta_k = 1,
+// 1.348, 1.614, 1.677, 1.693, so that a sinusoid reads its own amplitude
+// (psychov-research research/data/contrast_csf/radser2_band_calibration.py).
+// Kulikowski's matching then keeps max(c - G(t_s) + G(t_d), 0) of it (Kim et
+// al. 2025, Eq. 6, in Wanat & Mantiuk 2014's log contrast): t_s castleCSF's
+// threshold for the scene observer at the band's frequency in the scene and
+// the local adaptation, t_d the viewer's at its frequency on the display and
+// that light as the display shows it. Attenuation only, divided by the tone
+// curve's slope there so that the two never count one loss twice, and only
+// for bands of 0.5 cpd or more, below which the tone curve owns the contrast.
+
+// The scene's ring pixels per degree at ring position p: the centre's over
+// cos^1.5 of the angle off axis, the geometric mean of the radial and the
+// tangential (glareNear.x the centre's, glareNear.y the focal length, ring
+// pixels).
+float detailScenePpd(vec2 position) {
+    const vec2 offset = position - 0.5 * vec2(pc.targetExtent);
+    const float focal = pc.glareNear.y;
+    const float cosine = focal * inversesqrt(focal * focal + dot(offset, offset));
+    return pc.glareNear.x / (cosine * sqrt(cosine));
+}
+
+// A band's gain at ring position p for contrast c (log10 half-amplitude) and
+// nu cycles per ring pixel.
+// The light a texel's thresholds take: the scene's ring pixels per degree
+// there, its local adaptation (cd/m^2), that light as the display shows it
+// with the screen's black and the room's light on it (whiteBalance[0].w,
+// cd/m^2; audit H §3) and the tone curve's slope there.
+struct DetailLight {
+    float ppd;
+    float scene;
+    float shown;
+    float slope;
+};
+
+DetailLight detailLight(vec2 position, float exposure) {
+    DetailLight light;
+    light.ppd = detailScenePpd(position);
+    light.scene = localMean(position, pc.glareNear.w, pc.glareCore.z);
+    const float shown = light.scene * exposure * pc.display.x;
+    light.shown = eyeDisplayTone(shown, eyeDisplay()) * pc.display.w + pc.whiteBalance[0].w;
+    light.slope = max(eyeDisplaySlope(shown, eyeDisplay()), 1.0e-3);
+    return light;
+}
+
+// How much of night detail a pixel of `scene` cd/m^2 takes: none where the
+// scene is at or above the light the display shows it at (H §7: pixel-
+// identical there, where only the minified viewer's sharper sight would
+// change it), all of it from a stop below, smoothly between, so no contour of
+// the light shows. The pixel's own light, not its neighbourhood's: a bright
+// patch on a dark field keeps its pixels as they are, as uniform daylight
+// does.
+float detailStrength(float scene, float exposure) {
+    const float shown = eyeDisplayTone(scene * exposure * pc.display.x, eyeDisplay()) * pc.display.w
+        + pc.whiteBalance[0].w;
+    return clamp(log2(max(shown, 1.0e-12) / max(scene, 1.0e-12)), 0.0, 1.0);
+}
+
+// Night detail's decision, once a frame after the exposure resolve, from the
+// exposure every later pass reads: at or below the host's bound
+// (glareControl.x, -1 for none; world_rt_present_pass.cpp,
+// detail_exposure_bound) the display shows every pixel at most half its
+// scene's light, so no pixel's detailStrength leaves 0, and the first pass
+// runs without night detail and the levels' passes not at all. Each record
+// is written whole, its tiles and 1 or 0 in z, so that the dispatches and
+// the present take one decision.
+void detailDecide() {
+    const uint record = gl_LocalInvocationIndex;
+    if (record > kDetailLevelRecord + kGlareLevels - 1u) {
+        return;
+    }
+    const bool needed = !(ExposureState(pc.exposureState).exposure <= pc.glareControl.x);
+    const uint level = record == kDetailPlainRecord ? 0u : record - kDetailLevelRecord;
+    const uvec2 tiles = (uvec2(storedExtent(level)) + uint(kTile) - 1u) / uint(kTile);
+    const bool launched = record == kDetailPlainRecord ? !needed : needed;
+    DetailRecords(pc.detailRecords).records[record] = uvec4(tiles, launched ? 1u : 0u, 0u);
+}
+
+// Whether the frame's decision launched night detail's passes.
+bool detailLaunched() {
+    return DetailRecords(pc.detailRecords).records[kDetailLevelRecord].z != 0u;
+}
+
+float detailGain(float contrast, float nu, DetailLight light) {
+    const float rhoScene = nu * light.ppd;
+    if (rhoScene < 0.5 || !(contrast > 1.0e-5)) {
+        return 1.0;
+    }
+    const float threshold = 1.0 / eyeContrastSensitivity(rhoScene, light.scene);
+    if (threshold >= 1.0) {
+        return 0.0;
+    }
+    const float viewerThreshold = 1.0 / eyeContrastSensitivity(nu * pc.glareNear.z, light.shown);
+    const float kept = max(contrast - eyeLogContrast(threshold) + eyeLogContrast(min(viewerThreshold, 0.999999)), 0.0);
+    return clamp(kept / (light.slope * contrast), 0.0, 1.0);
+}
+
+// The gain night vision's colour step (nightColour's exponent, Wanat &
+// Mantiuk's s(Y_s) / s(Y_v)) puts on small chroma in a texel's light; 1
+// without night vision.
+float detailKappa(DetailLight light, float exposure) {
+    if ((pc.flags & kEyeNightVision) == 0u) {
+        return 1.0;
+    }
+    const float globalAdapt = exp2(ExposureState(pc.exposureState).eyeLog2Neural);
+    const float viewAdapt = max(light.scene, globalAdapt) * exposure * pc.display.x * pc.display.w;
+    return pow(min(nightSaturation(light.scene, pc.eyeControl.w) / nightSaturation(viewAdapt, pc.eyeControl.w), 1.0),
+        pc.eyeControl.y);
+}
+
+// A band's chroma gains, RG and YV, for contrasts c (cone contrast: the band
+// over the local achromatic mean) at nu cycles per ring pixel, in a texel's
+// light (H §3, chroma): Kulikowski's matching in cone contrast, max(c - t_s +
+// t_d, 0), with castleCSF's chromatic thresholds for the scene observer and
+// the viewer (none where the scene's is 1 or more), over kappa times c. So
+// the band loses what night vision's colour step leaves in excess: the larger
+// of the two losses, never their product.
+vec2 detailChromaGain(vec2 contrast, float nu, DetailLight light, float kappa) {
+    const float rhoScene = nu * light.ppd;
+    if (rhoScene < 0.5) {
+        return vec2(1.0);
+    }
+    const vec2 threshold = 1.0 / eyeChromaSensitivity(rhoScene, light.scene);
+    const vec2 viewerThreshold = 1.0 / eyeChromaSensitivity(nu * pc.glareNear.z, light.shown);
+    const vec2 kept = max(contrast - threshold + viewerThreshold, 0.0);
+    const vec2 gain = clamp(kept / (kappa * max(contrast, vec2(1.0e-5))), 0.0, 1.0);
+    return mix(mix(gain, vec2(0.0), greaterThanEqual(threshold, vec2(1.0))), vec2(1.0),
+        lessThanEqual(contrast, vec2(1.0e-5)));
+}
+
+// A level's pass (level j, band k = j + 1; glareControl: nu_k, beta_k, 1 when
+// band k is taken, 1 when a level above holds a change; glareCore: nu_0, 1
+// when band 0 is taken (level 0), the number of levels, the light the viewer
+// sees under the picture). The band's energy over the tile and its apron, the
+// luminance's and the chroma's, is blurred separably by a Gaussian of 2
+// texels (band 0's energies at level 0, already reduced from the ring, by
+// 0.9, their rest), then each texel's gains and the changes summed down to
+// it, Delta_j = E(Delta_(j+1)) + (m_k - 1) b_k, in log2 luminance and in
+// chroma.
+void detailPass(ivec2 tileOrigin, ivec2 local) {
+    const int index = int(gl_LocalInvocationIndex);
+    const uint level = pc.level;
+    const bool first = level == 0u;
+    const int texels = kDetailSpan * kDetailSpan;
+    const int rowsAt = 4 * texels;
+    const int rows = kDetailSpan * kTile;
+    const float beta = pc.glareControl.y;
+    const float exposure = ExposureState(pc.exposureState).exposure;
+    const ivec2 origin = tileOrigin - kDetailApron;
+    for (int at = index; at < texels; at += kTile * kTile) {
+        const ivec2 t = origin + ivec2(at % kDetailSpan, at / kDetailSpan);
+        const vec2 up = 0.5 * (vec2(t) + 0.5);
+        const float above = glareFilteredAlpha(level + 1u, up);
+        const float band = glareLoad(level, t).a - above;
+        storeFloat(at, beta * beta * band * band);
+        // The chroma's band over the local achromatic mean, in cone contrast.
+        const vec2 chroma = beta * (chromaLoad(level, t).rg - chromaBilinear(level + 1u, up).rg)
+            / (kOpponentWhiteA * exp2(above));
+        scratch[2 * texels + at] = packHalf2x16(min(chroma * chroma, vec2(65000.0)));
+        const vec4 energy = first ? detailEnergyLoad(t) : vec4(0.0);
+        storeFloat(texels + at, energy.r);
+        scratch[3 * texels + at] = packHalf2x16(energy.gb);
+    }
+    barrier();
+    const Gaussian taps = gaussianTaps(2.0, kDetailApron);
+    const Gaussian tapsFirst = gaussianTaps(0.9, 3);
+    for (int at = index; at < rows; at += kTile * kTile) {
+        const int centre = (at / kTile) * kDetailSpan + kDetailApron + at % kTile;
+        Gaussian walk = taps;
+        Gaussian walkFirst = tapsFirst;
+        vec2 row = vec2(scratchFloat(centre), scratchFloat(texels + centre));
+        vec4 rowChroma = vec4(scratchPair(2 * texels + centre), scratchPair(3 * texels + centre));
+        for (int offset = 1; offset <= kDetailApron; ++offset) {
+            const float tap = nextTap(walk);
+            row.x += tap * (scratchFloat(centre - offset) + scratchFloat(centre + offset));
+            rowChroma.xy += tap * (scratchPair(2 * texels + centre - offset) + scratchPair(2 * texels + centre + offset));
+            if (offset <= 3) {
+                const float tapFirst = nextTap(walkFirst);
+                row.y += tapFirst * (scratchFloat(texels + centre - offset) + scratchFloat(texels + centre + offset));
+                rowChroma.zw += tapFirst
+                    * (scratchPair(3 * texels + centre - offset) + scratchPair(3 * texels + centre + offset));
+            }
+        }
+        storeFloat(rowsAt + at, row.x * taps.norm);
+        storeFloat(rowsAt + rows + at, row.y * tapsFirst.norm);
+        storePair(rowsAt + 2 * rows + at, rowChroma.xy * taps.norm);
+        storePair(rowsAt + 3 * rows + at, rowChroma.zw * tapsFirst.norm);
+    }
+    barrier();
+    const ivec2 texel = tileOrigin + local;
+    if (outsideStored(level, texel + kBorder)) {
+        return;
+    }
+    const int centre = (local.y + kDetailApron) * kTile + local.x;
+    Gaussian walk = taps;
+    Gaussian walkFirst = tapsFirst;
+    vec2 pooled = vec2(scratchFloat(rowsAt + centre), scratchFloat(rowsAt + rows + centre));
+    vec4 pooledChroma = vec4(scratchPair(rowsAt + 2 * rows + centre), scratchPair(rowsAt + 3 * rows + centre));
+    for (int offset = 1; offset <= kDetailApron; ++offset) {
+        const float tap = nextTap(walk);
+        const int below = centre - offset * kTile;
+        const int beyond = centre + offset * kTile;
+        pooled.x += tap * (scratchFloat(rowsAt + below) + scratchFloat(rowsAt + beyond));
+        pooledChroma.xy += tap * (scratchPair(rowsAt + 2 * rows + below) + scratchPair(rowsAt + 2 * rows + beyond));
+        if (offset <= 3) {
+            const float tapFirst = nextTap(walkFirst);
+            pooled.y += tapFirst * (scratchFloat(rowsAt + rows + below) + scratchFloat(rowsAt + rows + beyond));
+            pooledChroma.zw += tapFirst
+                * (scratchPair(rowsAt + 3 * rows + below) + scratchPair(rowsAt + 3 * rows + beyond));
+        }
+    }
+    pooled *= vec2(taps.norm, tapsFirst.norm);
+    pooledChroma *= vec4(taps.norm, taps.norm, tapsFirst.norm, tapsFirst.norm);
+    // The texel's centre in ring pixels.
+    const vec2 position = (vec2(texel) + 0.5) * float(2u << level);
+    const vec2 up = 0.5 * (vec2(texel) + 0.5);
+    const vec4 summed = pc.glareControl.w > 0.0 ? detailBilinear(level + 1u, up) : vec4(0.0);
+    float change = summed.r;
+    vec2 changeChroma = summed.ba;
+    const bool taken = pc.glareControl.z > 0.0;
+    const bool firstTaken = first && pc.glareCore.y > 0.0;
+    float firstGain = 1.0;
+    vec2 firstChroma = vec2(1.0);
+    if (taken || firstTaken) {
+        const DetailLight light = detailLight(position, exposure);
+        const float kappa = detailKappa(light, exposure);
+        if (taken) {
+            const float band = glareLoad(level, texel).a - glareFilteredAlpha(level + 1u, up);
+            const float contrast = 0.30103 * sqrt(2.0 * pooled.x);
+            change += (detailGain(contrast, pc.glareControl.x, light) - 1.0) * band;
+            const vec2 bandChroma = chromaLoad(level, texel).rg - chromaBilinear(level + 1u, up).rg;
+            changeChroma += (detailChromaGain(sqrt(2.0 * pooledChroma.xy), pc.glareControl.x, light, kappa) - 1.0)
+                * bandChroma;
+        }
+        if (firstTaken) {
+            firstGain = detailGain(0.30103 * sqrt(2.0 * pooled.y), pc.glareCore.x, light);
+            firstChroma = detailChromaGain(sqrt(2.0 * pooledChroma.zw), pc.glareCore.x, light, kappa);
+        }
+    }
+    detailImageStore(level, texel + kBorder,
+        vec4(change, firstGain, clamp(changeChroma, vec2(-65000.0), vec2(65000.0))));
+    if (first) {
+        imageStore(detailChroma, texel + kBorder, vec4(firstChroma, 0.0, 0.0));
+    }
+}
+
+// Night detail's chroma level k from level k - 1: the [1 5 10 10 5 1]/32
+// filter, each way, over level k - 1's texels 2t - 2 to 2t + 3, as the
+// glare's down steps filter; the tile's texels below are read once, into
+// shared memory.
+void chromaDown(ivec2 tileOrigin, ivec2 local) {
+    const ivec2 below = 2 * tileOrigin - 2;
+    for (int at = int(gl_LocalInvocationIndex); at < kDownSpan * kDownSpan; at += kTile * kTile) {
+        const vec2 value = chromaLoad(pc.level - 1u, below + ivec2(at % kDownSpan, at / kDownSpan)).rg;
+        storeFloat(2 * at, value.x);
+        storeFloat(2 * at + 1, value.y);
+    }
+    barrier();
+    const ivec2 texel = tileOrigin + local;
+    if (outsideStored(pc.level, texel + kBorder)) {
+        return;
+    }
+    const float taps[6] = float[](1.0 / 32.0, 5.0 / 32.0, 10.0 / 32.0, 10.0 / 32.0, 5.0 / 32.0, 1.0 / 32.0);
+    vec2 sum = vec2(0.0);
+    for (int y = 0; y < 6; ++y) {
+        for (int x = 0; x < 6; ++x) {
+            const int at = 2 * ((2 * local.y + y) * kDownSpan + 2 * local.x + x);
+            sum += taps[x] * taps[y] * vec2(scratchFloat(at), scratchFloat(at + 1));
+        }
+    }
+    chromaImageStore(pc.level, texel + kBorder, vec4(sum, 0.0, 0.0));
+}
+
+// Bright adaptation. The eye adapts to the light where it looks: a sunlit
+// cloud, the sky about the sun or sunlit fog that it looks into shows its
+// shading, where one exposure for the scene, which the display tone curve
+// gives some 3 stops above mid grey (SDR), blows it to white. The region's
+// light is its local adaptation: the mean log light of the pixels near it
+// (a Gaussian of brightAdaptation.w cells) whose light lies near its own
+// (bins of a stop), read from the bilateral grid, as Chen, Paris & Durand
+// 2007 tone map (§5.1), so the light across an edge (a flame against the
+// dark, a branch against the sky) stays out of it and the region keeps its
+// detail with no halo or ring. Bins of a stop, not two: a soft edge (a
+// flashlight's beam) passes from the region's light to its own within a
+// stop, where wider bins drew a bright line along it. The eye adapts to the
+// glare's veil there too. Where that light, as the display shows it, stands
+// above the onset (half the display's peak), the region is shown darker by
+// the strength times the stops it stands over, the detail within it kept:
+// none below the onset, which the land's light lies under by day, and the
+// step in from it eased over a stop, so no contour shows.
+//
+// The eye adapts to a light the more completely the further it stands above
+// its surroundings, as cones turn their gain down to a light that falls on
+// them alone while colour adaptation stays with the scene. So a small
+// coloured light far above the room (a flame, lava) comes to rest within the
+// display's reach of its own colour, where the tone mapper still shows that
+// colour, rather than above it, where it can only show it pale. Its onset and
+// the stops it stands over are measured against its colour's reach
+// (colourReach), and the stops it keeps ease from 1.1, what the strength 0.6
+// leaves a region 2 stops over (sunlit cloud and sky stand under that),
+// towards 1.5: a flame's 1819 K rests near half of white, which PsychoV35
+// shows orange, its texture kept. White light has no colour to lose and keeps
+// the strength's share of its stops however far over, and so does a light 8
+// to 12 stops and more over (the sun, lightning), which bleaches the cones
+// it falls on until any colour looks white, so both still reach the
+// display's white. A colour of reach 0.65 to 0.95 (the pale blue sky about
+// the sun is 0.83) blends in between.
+const float kBrightKnee = 1.1;
+const float kBrightCeiling = 1.5;
+
+// BT.709 to BT.2020, linear (ITU-R BT.2087-0 Annex 1), by rows.
+const vec3 k709To2020[3] = vec3[](vec3(0.627403896, 0.329283039, 0.043313065),
+    vec3(0.069097289, 0.919540395, 0.011362316), vec3(0.016391439, 0.088013308, 0.895595253));
+
+// The share of the display's reach a light of this colour keeps at the
+// target gamut's edge: its luminance over its largest channel there, 1 for
+// white, 0.38 for a flame's 1819 K in BT.709. The target is BT.2020 where
+// pc.eyeControl.x is 1 (HDR10 fitted to it), else BT.709.
+float colourReach(vec3 colour) {
+    const float luminance = dot(kEyeLuminance709, colour);
+    const vec3 target = pc.eyeControl.x != 0.0
+        ? vec3(dot(k709To2020[0], colour), dot(k709To2020[1], colour), dot(k709To2020[2], colour))
+        : colour;
+    const float largest = max(target.r, max(target.g, target.b));
+    return luminance > 0.0 && largest > 0.0 ? clamp(luminance / largest, 0.05, 1.0) : 1.0;
+}
+
+// The stops a region `over` stops above its onset keeps: all of them up to
+// the onset, then the strength's share fewer, the step in eased over a stop.
+float brightKept(float over) {
+    const float stops = over <= 0.0 ? 0.0 : over < 1.0 ? 0.5 * over * over : over - 0.5;
+    return over - pc.brightAdaptation.x * stops;
+}
+
+// The grid's cells across and down the ring.
+ivec2 gridCells() {
+    const int cell = int(pc.brightAdaptation.z);
+    return (glareExtent(0u) + cell - 1) / cell;
+}
+
+// A light's position among the grid's bins, from its log2 in display units.
+float gridBin(float log2Display) {
+    return clamp((log2Display - kGridLowest) / kGridBinStops, 0.0, float(kGridBins) - 1.001);
+}
+
+// The splat's sums in shared memory are fixed point, 1/4096 of a level 0
+// texel's weight: 128 x 128 texels a cell at the top bin stay within 32 bits.
+const float kGridFixed = 4096.0;
+
+// One cell a workgroup: each texel of level 0 in it adds its weight to the
+// two bins about its log luminance, split linearly between them.
+void brightSplat(ivec2 cellIndex, float exposure) {
+    const int index = int(gl_LocalInvocationIndex);
+    if (index < 2 * kGridBins) {
+        scratch[index] = 0u;
+    }
+    barrier();
+    const int cell = int(pc.brightAdaptation.z);
+    const ivec2 first = cellIndex * cell;
+    const ivec2 extent = glareExtent(0u);
+    const float toDisplay = log2(exposure * pc.display.x);
+    for (int at = index; at < cell * cell; at += kTile * kTile) {
+        const ivec2 texel = first + ivec2(at % cell, at / cell);
+        if (all(lessThan(texel, extent))) {
+            const float bin = gridBin(glareImageLoad(0u, texel + kBorder).a + toDisplay);
+            const int low = int(bin);
+            const float high = bin - float(low);
+            atomicAdd(scratch[2 * low], uint((1.0 - high) * kGridFixed + 0.5));
+            atomicAdd(scratch[2 * low + 1], uint((1.0 - high) * bin * kGridFixed + 0.5));
+            atomicAdd(scratch[2 * low + 2], uint(high * kGridFixed + 0.5));
+            atomicAdd(scratch[2 * low + 3], uint(high * bin * kGridFixed + 0.5));
+        }
+    }
+    barrier();
+    if (index < kGridBins) {
+        imageStore(brightGrid, ivec2(cellIndex.x, index * gridCells().y + cellIndex.y),
+            vec4(float(scratch[2 * index + 1]), float(scratch[2 * index]), 0.0, 0.0) / kGridFixed);
+    }
+}
+
+// A grid texel; nothing lies past the ring's cells or the bins.
+vec2 gridLoad(bool across, ivec2 cell, int bin) {
+    const ivec2 cells = gridCells();
+    if (any(lessThan(cell, ivec2(0))) || any(greaterThanEqual(cell, cells)) || bin < 0 || bin >= kGridBins) {
+        return vec2(0.0);
+    }
+    const ivec2 texel = ivec2(cell.x, bin * cells.y + cell.y);
+    return (across ? imageLoad(brightGridAcross, texel) : imageLoad(brightGrid, texel)).xy;
+}
+
+// The grid blurred by a Gaussian of brightAdaptation.w cells, across the
+// cells (level 0) and then down them (level 1), which also takes [1 2 1] / 4
+// across the bins.
+void brightBlur(ivec2 texel) {
+    const ivec2 cells = gridCells();
+    if (texel.x >= cells.x || texel.y >= kGridBins * cells.y) {
+        return;
+    }
+    const int bin = texel.y / cells.y;
+    const ivec2 cell = ivec2(texel.x, texel.y - bin * cells.y);
+    const float sigma = pc.brightAdaptation.w;
+    const int radius = int(ceil(3.0 * sigma));
+    const bool across = pc.level == 0u;
+    vec2 sum = vec2(0.0);
+    for (int offset = -radius; offset <= radius; ++offset) {
+        const float weight = exp(-0.5 * float(offset * offset) / (sigma * sigma));
+        sum += weight * (across ? gridLoad(false, cell + ivec2(offset, 0), bin)
+            : 0.25 * gridLoad(true, cell + ivec2(0, offset), bin - 1) + 0.5 * gridLoad(true, cell + ivec2(0, offset), bin)
+                + 0.25 * gridLoad(true, cell + ivec2(0, offset), bin + 1));
+    }
+    if (across) {
+        imageStore(brightGridAcross, texel, vec4(sum, 0.0, 0.0));
+    } else {
+        imageStore(brightGrid, texel, vec4(sum, 0.0, 0.0));
+    }
+}
+
+// A pixel whose bins hold no light about it (a bright pixel its level 0
+// texel shares with the dark) keeps its own: its weight beside the grid's,
+// 1/100 of a texel's.
+const float kGridOwnWeight = 0.01;
+
+float brightAdaptationGain(vec2 centre, float own, float exposure, vec3 veil, vec3 colour) {
+    // The grid read trilinearly at the pixel's place and own light: cell
+    // centres at (c + 0.5) cells of level 0 texels, 2 ring pixels each.
+    // Clamping pos to [0.5, cells - 0.5] keeps each bin's bilinear footprint
+    // strictly inside its own [0, cells) slice of the backing image.
+    const float ownBin = gridBin(log2(max(own, kLocalAdaptationFloor) * exposure * pc.display.x));
+    const int low = int(ownBin);
+    const float high = ownBin - float(low);
+    const ivec2 cells = gridCells();
+    const vec2 pos = clamp(centre / (2.0 * pc.brightAdaptation.z), vec2(0.5), vec2(cells) - 0.5);
+    const vec2 invSize = 1.0 / vec2(textureSize(brightGridFiltered, 0));
+    const vec2 lowVal = textureLod(brightGridFiltered, vec2(pos.x, float(low * cells.y) + pos.y) * invSize, 0.0).xy;
+    const vec2 highVal =
+        textureLod(brightGridFiltered, vec2(pos.x, float((low + 1) * cells.y) + pos.y) * invSize, 0.0).xy;
+    const vec2 sum = mix(lowVal, highVal, high);
+    const float bin = (sum.x + kGridOwnWeight * ownBin) / (sum.y + kGridOwnWeight);
+    const float local = exp2(kGridLowest + bin * kGridBinStops) + dot(kEyeLuminance709, veil) * pc.display.x;
+    const float reach = colourReach(colour);
+    const float overWhite = log2(max(local, 1.0e-12) / pc.brightAdaptation.y);
+    const float overColour = overWhite - log2(reach);
+    if (overColour <= 0.0 && overWhite <= 0.0) {
+        return 1.0;
+    }
+    float keptColour = brightKept(overColour);
+    if (keptColour > kBrightKnee) {
+        const float x = (keptColour - kBrightKnee) / (kBrightCeiling - kBrightKnee);
+        keptColour = kBrightKnee + (kBrightCeiling - kBrightKnee) * x * inversesqrt(1.0 + x * x);
+    }
+    const float white = max(smoothstep(0.65, 0.95, reach), smoothstep(8.0, 12.0, overWhite));
+    return exp2(mix(keptColour - overColour, brightKept(overWhite) - overWhite, white));
+}
+
+void present(uvec2 pixel, float exposure, vec3 nearGlare) {
+    ExposureState state = ExposureState(pc.exposureState);
+    vec3 radiance = shownRadiance(pixel);
+    const float sceneLight = dot(kEyeLuminance709, radiance);
+    const vec2 centre = vec2(pixel) + 0.5;
+    float detailScale = 1.0;
+    vec2 chromaChange = vec2(0.0);
+    // Night detail where the decision ran its passes (detailDecide); on the
+    // other frames its strength is 0 at every finite pixel, which the step
+    // then leaves as it is. A pixel whose own light is not finite (outside
+    // the source's contract) takes the step on every frame, as it did: its
+    // NaN arithmetic there gives the same pixel whatever the levels hold.
+    if ((pc.flags & kEyeNightDetail) != 0u && (detailLaunched() || !exposureIsFinite(sceneLight))) {
+        // Night detail's last step: l' = l + s (E(Delta_0) + (m_0 - 1) b_0),
+        // and the chroma's C' = C + s (E(Delta_0) + (m_0 - 1) b_0), of the
+        // light as the eye has adapted to its colour, s as much of it as the
+        // pixel's own light takes (detailStrength).
+        const float luminance = dot(kEyeLuminance709, radiance);
+        const float l = log2(max(luminance, kLocalAdaptationFloor));
+        const float band = l - glareFilteredAlpha(0u, centre * 0.5);
+        const vec4 detail = detailBilinear(0u, centre * 0.5);
+        const float strength = detailStrength(luminance, exposure);
+        detailScale = exp2(strength * (detail.x + (detail.y - 1.0) * band));
+        const vec2 bandChroma = opponentChroma(detailColour(radiance)) - chromaBilinear(0u, centre * 0.5).rg;
+        chromaChange = strength * (detail.zw + (detailChromaBilinear(0u, centre * 0.5).rg - 1.0) * bandChroma);
+        radiance *= detailScale;
+    }
+    // The eye adapts to the light's colour before its rods join in.
+    const bool colourAdapted = (pc.flags & kEyeColourAdaptation) != 0u;
+    if (colourAdapted) {
+        radiance = whiteBalanced(radiance);
+    }
+    if (any(notEqual(chromaChange, vec2(0.0)))) {
+        radiance = detailChromaApplied(radiance, detailScale * chromaChange);
+    }
+    if ((pc.flags & kEyeNightVision) != 0u) {
+        // The scene observer's local adaptation: Vangorp et al. 2015, "A
+        // model of local adaptation", ACM TOG 34(6):166, model 7, 0.131
+        // degrees by default (research/05 §2).
+        const float sceneAdapt = localMean(centre, pc.glareControl.x, pc.glareControl.y);
+        // The scene observer's cones and rods follow the local light. The
+        // viewer adapts to the display's mean or this region's light,
+        // whichever is larger (research/05 §3: per-pixel viewer adaptation
+        // overstates the viewer's own night vision).
+        const float globalAdapt = exp2(state.eyeLog2Neural);
+        const float displayPerScene = exposure * pc.display.x * pc.display.w;
+        radiance = nightColour(radiance, sceneAdapt, sceneAdapt, max(sceneAdapt, globalAdapt) * displayPerScene,
+            pc.eyeControl.y, pc.eyeControl.z, pc.eyeControl.w);
+    }
+    vec3 veil = nearGlare;
+    if ((pc.flags & kGlareVeilLevels) != 0u) {
+        veil += textureLod(veilFiltered[0], (centre * 0.5 + float(kBorder)) / vec2(storedExtent(0u)), 0.0).rgb;
+    }
+    // The veil is light the viewer sees, added whole.
+    vec3 shown = (colourAdapted ? radiance * exposure : whiteBalanced(radiance * exposure)) + veil;
+    if (pc.brightAdaptation.x > 0.0) {
+        shown *= brightAdaptationGain(centre, sceneLight, exposure, veil, shown);
+    }
+    const vec3 stored = min(shown, vec3(kMaxStoredRadiance));
+    imageStore(target, ivec2(pixel), vec4(stored, 1.0));
+}
+
+void main() {
+    const ivec2 local = ivec2(gl_LocalInvocationID.xy);
+    const ivec2 tileOrigin = ivec2(gl_WorkGroupID.xy) * kTile;
+    const ivec2 texel = tileOrigin + local;
+    // The whole workgroup reads each tile, so none leaves before it.
+    if (kStage == kStagePresent || kStage == kStagePresentNear || kNearWide) {
+        const float exposure = ExposureState(pc.exposureState).exposure;
+        // The ring's Gaussians reach at most 12 pixels, over which a source's
+        // solid angle changes by under 2% even in a corner and evenly about
+        // the pixel, so their veil takes its own pixel's.
+        const vec3 nearGlare = kStage == kStagePresentNear || kNearWide
+            ? nearVeil(tileOrigin, local) * sourceSolidAngle(vec2(texel) + 0.5)
+            : vec3(0.0);
+        if (all(lessThan(uvec2(texel), pc.targetExtent))) {
+            present(uvec2(texel), exposure, nearGlare);
+        }
+    } else if (kStage == kStageBrightSplat) {
+        brightSplat(ivec2(gl_WorkGroupID.xy), ExposureState(pc.exposureState).exposure);
+    } else if (kStage == kStageBrightBlur) {
+        brightBlur(texel);
+    } else if (kStage == kStageDetail) {
+        detailPass(tileOrigin - kBorder, local);
+    } else if (kStage == kStageChromaDown) {
+        chromaDown(tileOrigin - kBorder, local);
+    } else if (kStage == kStageGlareVeil) {
+        glareVeil(tileOrigin - kBorder, local);
+    } else if (kStage == kStageGlareFirst || kFirstDetail) {
+        glareFirst(tileOrigin - kBorder, local, ExposureState(pc.exposureState).exposure);
+    } else if (kStage == kStageDetailDecide) {
+        detailDecide();
+    } else {
+        glareDown(tileOrigin - kBorder, local);
+    }
+}

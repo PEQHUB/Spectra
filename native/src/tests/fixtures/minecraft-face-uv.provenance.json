@@ -1,0 +1,17 @@
+{
+  "minecraft": "26.4-snapshot-2",
+  "formatVersion": 1,
+  "bytes": 44364,
+  "sha256": "8cb1daac3fc859daf360918510fa3cf378927430f0cecee12997bed029a10726",
+  "generator": "mod/src/test/java/renderer/host/FaceUvReferenceTestMain.java",
+  "generatorSha256": "04b9f1799a806f2eb21340a468e346e5d12e040eea1042ff4e679ac8fa5702fb",
+  "engineSources": {
+    "net/minecraft/client/resources/model/cuboid/FaceBakery.java": "66e8ca262821f2e0c670a25ff20e31670aefeafab79eb1adc95f03273359cebe",
+    "net/minecraft/client/renderer/FaceInfo.java": "6ec92dbdb2e52c774e7164ca2934fde4f794fd7315d909a82648ab17b0f56251",
+    "net/minecraft/client/resources/model/cuboid/CuboidFace.java": "2cd8e61c5f02b867ab6c3ee94ffd02fc75c0b84ceb7182271cf6bf48bd1a00f5",
+    "com/mojang/math/Quadrant.java": "47cc5d94843ff5fd915360f331702c7171a1f4523f68d8cf86dbeddccdba2456"
+  },
+  "generatorEvidence": "results/dev-loop/20261001_090742_dev_loop.logs/01-gradle-focused-gate.log; generator completed; outer dev-loop terminated",
+  "role": "Offline test reference only, excluded from product resource loading",
+  "nativeVerification": "results/dev-loop/20261001_092912_dev_loop.json: comparator compiled; all 336 cases match pinned engine reference"
+}

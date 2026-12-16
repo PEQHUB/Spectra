@@ -1,0 +1,32 @@
+include("${CMAKE_CURRENT_LIST_DIR}/spv_text.cmake")
+
+renderer_embed_spv("${RGEN_PARTICLE_LIGHT_SPV}" "world_rt_particle_light_rgen" RGEN_PARTICLE_LIGHT_TEXT)
+renderer_embed_spv("${RGEN_CLOUD_NOISE_SPV}" "world_rt_cloud_noise_rgen" RGEN_CLOUD_NOISE_TEXT)
+renderer_embed_spv("${RGEN_CLOUD_SHADOW_SPV}" "world_rt_cloud_shadow_rgen" RGEN_CLOUD_SHADOW_TEXT)
+renderer_embed_spv("${RGEN_CLOUD_ENV_SPV}" "world_rt_cloud_env_rgen" RGEN_CLOUD_ENV_TEXT)
+renderer_embed_spv("${RGEN_OVERLAY_SPV}" "world_rt_overlay_rgen" RGEN_OVERLAY_TEXT)
+renderer_embed_spv("${RGEN_SKY_CONSTANTS_SPV}" "world_rt_sky_constants_rgen" RGEN_SKY_CONSTANTS_TEXT)
+renderer_embed_spv("${RCALL_SHADOW_GLASS_SPV}" "world_rt_shadow_glass_rcall" RCALL_SHADOW_GLASS_TEXT)
+renderer_embed_spv("${EXPOSURE_METER_COMP_SPV}" "world_rt_exposure_meter_comp" EXPOSURE_METER_COMP_TEXT)
+renderer_embed_spv("${EXPOSURE_RESOLVE_COMP_SPV}" "world_rt_exposure_resolve_comp" EXPOSURE_RESOLVE_COMP_TEXT)
+renderer_embed_spv("${PRESENT_COMP_SPV}" "world_rt_present_comp" PRESENT_COMP_TEXT)
+renderer_embed_spv("${REFERENCE_COMP_SPV}" "world_rt_reference_comp" REFERENCE_COMP_TEXT)
+renderer_embed_spv("${BURST_COMP_SPV}" "world_rt_burst_comp" BURST_COMP_TEXT)
+renderer_embed_spv("${BOLT_COMP_SPV}" "world_rt_bolt_comp" BOLT_COMP_TEXT)
+renderer_embed_spv("${SKY_TABLES_COMP_SPV}" "world_rt_sky_tables_comp" SKY_TABLES_COMP_TEXT)
+renderer_embed_spv("${SKY_CUBE_COMP_SPV}" "world_rt_sky_cube_comp" SKY_CUBE_COMP_TEXT)
+renderer_embed_spv("${CLOUD_MARCH_COMP_SPV}" "world_rt_cloud_march_comp" CLOUD_MARCH_COMP_TEXT)
+renderer_embed_spv("${FRAME_GENERATION_COMP_SPV}" "world_rt_frame_generation_comp" FRAME_GENERATION_COMP_TEXT)
+renderer_embed_spv("${OUTPUT_VS_SPV}" "output_modes_vs" OUTPUT_VS_TEXT)
+renderer_embed_spv("${OUTPUT_PS_SPV}" "output_modes_ps" OUTPUT_PS_TEXT)
+renderer_embed_spv("${OUTPUT_HDR_PS_SPV}" "output_modes_hdr_ps" OUTPUT_HDR_PS_TEXT)
+
+renderer_embed_spv("${OUTPUT_PRESENT_PS_SPV}" "output_modes_present_ps" OUTPUT_PRESENT_PS_TEXT)
+renderer_embed_spv("${OUTPUT_HUDLESS_PS_SPV}" "output_modes_hudless_ps" OUTPUT_HUDLESS_PS_TEXT)
+renderer_embed_spv("${OUTPUT_HDR_HUDLESS_PS_SPV}" "output_modes_hdr_hudless_ps" OUTPUT_HDR_HUDLESS_PS_TEXT)
+renderer_embed_spv("${OUTPUT_PRESENT_FRAME_GENERATION_PS_SPV}" "output_modes_present_frame_generation_ps"
+    OUTPUT_PRESENT_FRAME_GENERATION_PS_TEXT)
+renderer_embed_spv("${WEATHER_DEPTH_PS_SPV}" "weather_depth_ps" WEATHER_DEPTH_PS_TEXT)
+
+
+file(WRITE "${OUTPUT_HEADER}" "#pragma once\n#include <cstddef>\n#include <cstdint>\n\nnamespace renderer_shaders {\n\n${RGEN_PARTICLE_LIGHT_TEXT}${RGEN_CLOUD_NOISE_TEXT}${RGEN_CLOUD_SHADOW_TEXT}${RGEN_CLOUD_ENV_TEXT}${RGEN_OVERLAY_TEXT}${RGEN_SKY_CONSTANTS_TEXT}${RCALL_SHADOW_GLASS_TEXT}${EXPOSURE_METER_COMP_TEXT}${EXPOSURE_RESOLVE_COMP_TEXT}${PRESENT_COMP_TEXT}${REFERENCE_COMP_TEXT}${BURST_COMP_TEXT}${BOLT_COMP_TEXT}${SKY_TABLES_COMP_TEXT}${SKY_CUBE_COMP_TEXT}${CLOUD_MARCH_COMP_TEXT}${FRAME_GENERATION_COMP_TEXT}${OUTPUT_VS_TEXT}${OUTPUT_PS_TEXT}${OUTPUT_HDR_PS_TEXT}${OUTPUT_PRESENT_PS_TEXT}${OUTPUT_HUDLESS_PS_TEXT}${OUTPUT_HDR_HUDLESS_PS_TEXT}${OUTPUT_PRESENT_FRAME_GENERATION_PS_TEXT}${WEATHER_DEPTH_PS_TEXT}} // namespace renderer_shaders\n")

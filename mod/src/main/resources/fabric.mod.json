@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "id": "native_renderer",
+  "version": "${version}",
+  "name": "Spectra",
+  "description": "Path-traced lighting for vanilla Minecraft on NVIDIA RTX GPUs (Windows): the game stays vanilla and only the image changes. Setup offers optional NVIDIA DLSS, Streamline and Prague sky data downloads.",
+  "authors": [
+    "Renderer Contributors"
+  ],
+  "license": ["MIT", "LicenseRef-NVIDIA-RTX-SDKs"],
+  "environment": "client",
+  "entrypoints": {
+    "preLaunch": [
+      "renderer.client.setup.RuntimeFiles"
+    ],
+    "client": [
+      "renderer.client.RendererClient",
+      "renderer.client.bench.DevelopmentClient"
+    ]
+  },
+  "mixins": [
+    "client.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=${loader_version}",
+    "fabric-lifecycle-events-v1": "*",
+    "fabric-key-mapping-api-v1": "*",
+    "fabric-resource-loader-v1": "*",
+    "minecraft": "${minecraft_dependency_version}"
+  },
+  "breaks": {
+    "sodium": "*",
+    "iris": "*"
+  }
+}

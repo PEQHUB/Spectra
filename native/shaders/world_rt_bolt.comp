@@ -1,0 +1,112 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+// Draws the lightning (frame/world_rt_lightning.h) into the picture the frame
+// shows, unexposed (cd/m^2), after Ray Reconstruction, so the eye's glare
+// takes it: only the tiles the channels reach, one group a tile. A pixel takes
+// the brightest of its tile's pieces, so a joint is no brighter than the line,
+// each a Gaussian across it, cut at three sigma without a step; the render
+// depth hides what lies behind the scene.
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0, rgba32f) uniform image2D target;
+// The view depth of the frame's rays (m, along the camera's forward axis).
+layout(set = 0, binding = 1, r32f) uniform readonly image2D scene_depth;
+
+// WorldRtBoltDrawSegment.
+struct Segment {
+    vec4 ends;
+    vec2 depths;
+    float luminance;
+    float sigma;
+};
+
+// WorldRtBoltDrawTile.
+struct Tile {
+    uint x;
+    uint y;
+    uint first;
+    uint count;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Segments {
+    Segment at[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Tiles {
+    Tile at[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Indices {
+    uint at[];
+};
+
+// WorldRtBoltPush (frame/world_rt_bolt_pass.cpp).
+layout(push_constant) uniform Push {
+    Segments segments;
+    Tiles tiles;
+    Indices indices;
+    // The depth's samples lie at their pixels' centres less this (render px).
+    vec2 jitter;
+    // Render pixels a pixel of the target spans.
+    vec2 depth_scale;
+    vec2 unused;
+    // The flash's colour at unit luminance.
+    vec4 colour;
+} push;
+
+// How much of what lies at view depth `z` over the target's point `at` the
+// scene leaves in sight: the four depth samples about it, weighed bilinearly.
+float in_sight(const vec2 at, const float z) {
+    const vec2 point = at * push.depth_scale + push.jitter - 0.5;
+    const ivec2 first = ivec2(floor(point));
+    const vec2 f = point - vec2(first);
+    const ivec2 last = imageSize(scene_depth) - 1;
+    float share = 0.0;
+    for (int k = 0; k < 4; ++k) {
+        const ivec2 corner = ivec2(k & 1, k >> 1);
+        const vec2 weight = mix(1.0 - f, f, vec2(corner));
+        if (z < imageLoad(scene_depth, clamp(first + corner, ivec2(0), last)).r) {
+            share += weight.x * weight.y;
+        }
+    }
+    return share;
+}
+
+void main() {
+    const Tile tile = push.tiles.at[gl_WorkGroupID.x];
+    const ivec2 pixel = ivec2(uvec2(tile.x, tile.y) * gl_WorkGroupSize.xy + gl_LocalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, imageSize(target)))) {
+        return;
+    }
+    const vec2 at = vec2(pixel) + 0.5;
+    // The Gaussian at three sigma, taken off so it ends at 0.
+    const float edge = exp(-4.5);
+    float light = 0.0;
+    float depth = 0.0;
+    for (uint i = 0; i < tile.count; ++i) {
+        const Segment s = push.segments.at[push.indices.at[tile.first + i]];
+        const vec2 along = s.ends.zw - s.ends.xy;
+        const float squared = dot(along, along);
+        const float t = squared > 0.0 ? clamp(dot(at - s.ends.xy, along) / squared, 0.0, 1.0) : 0.0;
+        const vec2 off = at - s.ends.xy - along * t;
+        const float across = dot(off, off) / (s.sigma * s.sigma);
+        if (across >= 9.0) {
+            continue;
+        }
+        const float value = s.luminance * (exp(-0.5 * across) - edge) / (1.0 - edge);
+        if (value > light) {
+            light = value;
+            // 1 / z runs straight across the screen.
+            depth = 1.0 / mix(1.0 / s.depths.x, 1.0 / s.depths.y, t);
+        }
+    }
+    if (!(light > 0.0)) {
+        return;
+    }
+    light *= in_sight(at, depth);
+    if (!(light > 0.0)) {
+        return;
+    }
+    const vec4 shown = imageLoad(target, pixel);
+    imageStore(target, pixel, vec4(shown.rgb + push.colour.rgb * light, shown.a));
+}

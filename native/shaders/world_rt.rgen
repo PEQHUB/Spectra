@@ -1,0 +1,880 @@
+#version 460
+#extension GL_EXT_ray_tracing : require
+#extension GL_EXT_ray_query : require
+#extension GL_GOOGLE_include_directive : require
+// [[dont_unroll]] (world_rt_integrator.glsl's camera lights) in every variant.
+#extension GL_EXT_control_flow_attributes : require
+
+// The passes RTXPT's frames take from Spectra, one variant each:
+// PARTICLE_LIGHT 1 builds the particle light pass (world_rt_particles.glsl);
+// CLOUD_NOISE 1, CLOUD_SHADOW 1 and CLOUD_ENV 1 the clouds' passes
+// (world_rt_clouds.glsl); OVERLAY 1 what the camera sees before the paths'
+// first hits, after them; SKY_CONSTANTS 1 the frame's sky constants.
+#ifndef PARTICLE_LIGHT
+#define PARTICLE_LIGHT 0
+#endif
+#ifndef CLOUD_NOISE
+#define CLOUD_NOISE 0
+#endif
+#ifndef CLOUD_SHADOW
+#define CLOUD_SHADOW 0
+#endif
+#ifndef CLOUD_ENV
+#define CLOUD_ENV 0
+#endif
+#ifndef OVERLAY
+#define OVERLAY 0
+#endif
+#ifndef SKY_CONSTANTS
+#define SKY_CONSTANTS 0
+#endif
+// The sky's map's lanes work out a texel's march together (world_rt_clouds.glsl,
+// kCloudLanes).
+#if CLOUD_ENV
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT topLevelAS;
+// Unexposed radiance (cd/m^2), finite and nonnegative: Ray
+// Reconstruction's noisy colour (RR §3.4.5), else exposed by the present pass
+// (shaders/world_rt_present.comp). a: 1 where the primary ray hit a surface;
+// between the paths and the overlay pass, cameraFirstHit's code.
+layout(set = 0, binding = 1, rgba32f) uniform image2D outImage;
+// The primary hit's guides for Ray Reconstruction (RR §3.4); where the ray
+// missed they hold the guide's sky values. The exposure meter
+// (shaders/world_rt_exposure_meter.comp) also sorts pixels by the depth,
+// kSkyDistance where the ray missed, and by the diffuse albedo's alpha, 1
+// where the hit emits; where the ray missed, how much of the sky the clouds
+// hide (OVERLAY), which it meters as the bright reflectors they are.
+layout(set = 0, binding = 7, r32f) uniform image2D outLinearDepth;
+layout(set = 0, binding = 8, rgba16f) uniform image2D outDiffuseAlbedo;
+layout(set = 0, binding = 9, rgba16f) uniform image2D outNormalRoughness;
+layout(set = 0, binding = 11, rg32f) uniform image2D outMotionVectors;
+layout(set = 0, binding = 13, rgba16f) uniform image2D outSpecularAlbedo;
+layout(set = 0, binding = 14, r16f) uniform image2D outSpecularHitDistance;
+// The particle sheets, weather and air the camera sees, premultiplied and
+// unexposed: Ray Reconstruction's transparency layer (RR §3.4.10), while
+// visuals.info.z says it runs.
+layout(set = 0, binding = 15, rgba32f) uniform image2D outTransparency;
+layout(set = 0, binding = 36, rg32f) uniform image2D outTransparencyMotion;
+// The clouds' noise and the optical depth toward the sun or moon over the
+// shadow volume (frame/world_rt_clouds.h), sampled; their passes write them.
+layout(set = 0, binding = 16) uniform sampler3D cloudNoise;
+layout(set = 0, binding = 17) uniform sampler3D cloudShadow;
+layout(set = 0, binding = 18, rgba8) uniform writeonly image3D cloudNoiseImage;
+layout(set = 0, binding = 19, rg16f) uniform writeonly image3D cloudShadowImage;
+// The sky with its clouds in every direction from the camera
+// (frame/world_rt_clouds.h): sampled, and written by its pass.
+layout(set = 0, binding = 20) uniform sampler2D cloudEnvironment;
+layout(set = 0, binding = 21, rgba16f) uniform writeonly image2D cloudEnvironmentImage;
+// The clouds' far shadow map (world_rt_clouds.glsl), sampled, and written by
+// their shadow pass.
+layout(set = 0, binding = 22) uniform sampler2D cloudFarShadow;
+layout(set = 0, binding = 23, rgba16f) uniform writeonly image2D cloudFarShadowImage;
+// The heights the sky's map's clouds hide it at (world_rt_clouds.glsl),
+// sampled, and written by its pass.
+layout(set = 0, binding = 24) uniform sampler2D cloudEnvironmentHeight;
+layout(set = 0, binding = 25, rg16f) uniform writeonly image2D cloudEnvironmentHeightImage;
+// The cloud map (world_rt_clouds.glsl), sampled, and written each frame by
+// its pass.
+layout(set = 0, binding = 26) uniform sampler2D cloudMap;
+layout(set = 0, binding = 27, rgba16f) uniform writeonly image2D cloudMapImage;
+// The high-cloud and gravity-wave mipped 2D noise (frame/world_rt_clouds.h),
+// sampled at all mip levels and written at mip 0 by CLOUD_NOISE.
+layout(set = 0, binding = 34) uniform sampler2D cloudHighNoise;
+layout(set = 0, binding = 35, rgba8) uniform writeonly image2D cloudHighNoiseImage;
+#if OVERLAY
+// The clouds' view at High cloud quality (frame/world_rt_clouds.h): the
+// frame's samples, one of each 2 x 2 block, rgba their light and what they
+// let through, and where along their rays they begin and how far the rays
+// reached, which world_rt_cloud_march.comp writes; the history they are laid
+// into, sampled, and its next state, which the next frame reads as its
+// history.
+layout(set = 0, binding = 28, rgba16f) uniform readonly image2D cloudSamples;
+layout(set = 0, binding = 29, rg16f) uniform readonly image2D cloudSampleDepths;
+layout(set = 0, binding = 30) uniform sampler2D cloudHistory;
+layout(set = 0, binding = 31) uniform sampler2D cloudHistoryDepths;
+layout(set = 0, binding = 32, rgba16f) uniform writeonly image2D cloudResolved;
+layout(set = 0, binding = 33, rg16f) uniform writeonly image2D cloudResolvedDepths;
+#endif
+#include "world_rt_sky.glsl"
+
+layout(push_constant) uniform WorldRtPushConstants {
+    vec4 minBounds;
+    vec4 maxBounds;
+    vec4 cameraOrigin;
+    vec4 cameraRight;
+    vec4 cameraUp;
+    vec4 cameraForward;
+    ivec4 info;
+} pc;
+
+#include "world_rt_surface.glsl"
+
+#include "world_rt_shadow_payload.glsl"
+
+layout(location = 0) rayPayloadEXT WorldRtSurfacePayload surfacePayload;
+// The shadow ray's, which its query fills (world_rt_common.glsl).
+WorldRtShadowPayload shadowPayload;
+
+// The depth and the specular hit distance of the sky: FP16's largest finite
+// value, which RR §3.4.9 gives for the sky's hit distance. The exposure
+// meter (shaders/world_rt_exposure_meter.comp) uses the same value.
+const float kSkyDistance = 65504.0;
+
+// The segment every shadow ray hands the shadow callable.
+#include "world_rt_shadow_glass.glsl"
+layout(location = 1) callableDataEXT ShadowSegmentCall shadowSegment;
+#include "world_rt_common.glsl"
+#include "world_rt_emission.glsl"
+#include "world_rt_dielectric.glsl"
+// The hit shaders' records and materials, which the raygen reads too,
+// under its own push constants.
+#define WORLD_RT_INLINE_HITS 1
+#include "world_rt_hit_data.glsl"
+#include "world_rt_material.glsl"
+#include "world_rt_clouds.glsl"
+#include "world_rt_particles.glsl"
+#include "world_rt_weather.glsl"
+
+// Non-finite radiance, which only a defect produces, is stored as black.
+vec3 finiteRadiance(vec3 radiance) {
+    radiance = mix(radiance, vec3(0.0), isnan(radiance));
+    radiance = mix(radiance, vec3(0.0), isinf(radiance));
+    return max(radiance, vec3(0.0));
+}
+
+#include "world_rt_camera_view.glsl"
+#if OVERLAY
+#include "world_rt_gpu_cost.glsl"
+#endif
+
+#if CLOUD_NOISE
+// The clouds' noise, once: a 128^3 tileable volume of a Perlin-Worley blend
+// (r: Perlin's fractal sum drawn up to Worley's, Schneider 2015, "The
+// Real-time Volumetric Cloudscapes of Horizon Zero Dawn") and three fractal
+// sums of inverted Worley noise at 4, 8 and 16 cells across (gba).
+uint cloudNoiseHash(uvec3 v) {
+    v = v * uvec3(1597334673u, 3812015801u, 2798796415u);
+    uint n = (v.x ^ v.y ^ v.z) * 1597334673u;
+    n ^= n >> 16u;
+    n *= 0x7feb352du;
+    n ^= n >> 15u;
+    return n;
+}
+
+vec3 cloudNoiseLattice(ivec3 cell, int period) {
+    const uint h = cloudNoiseHash(uvec3((cell % period + period) % period));
+    return vec3(float(h & 1023u), float((h >> 10u) & 1023u), float((h >> 20u) & 1023u)) / 1023.0;
+}
+
+float cloudWorleyNoise(vec3 p, int period) {
+    const vec3 scaled = p * float(period);
+    const ivec3 cell = ivec3(floor(scaled));
+    const vec3 local = scaled - vec3(cell);
+    float nearest = 1.0;
+    for (int z = -1; z <= 1; ++z) {
+        for (int y = -1; y <= 1; ++y) {
+            for (int x = -1; x <= 1; ++x) {
+                const ivec3 offset = ivec3(x, y, z);
+                nearest = min(nearest, distance(local, vec3(offset) + cloudNoiseLattice(cell + offset, period)));
+            }
+        }
+    }
+    return 1.0 - clamp(nearest, 0.0, 1.0);
+}
+
+float cloudWorleySum(vec3 p, int period) {
+    return cloudWorleyNoise(p, period) * 0.625
+        + cloudWorleyNoise(p, period * 2) * 0.25
+        + cloudWorleyNoise(p, period * 4) * 0.125;
+}
+
+float cloudPerlinNoise(vec3 p, int period) {
+    const vec3 scaled = p * float(period);
+    const ivec3 cell = ivec3(floor(scaled));
+    const vec3 f = scaled - vec3(cell);
+    const vec3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float corners[8];
+    for (int corner = 0; corner < 8; ++corner) {
+        const ivec3 offset = ivec3(corner & 1, (corner >> 1) & 1, (corner >> 2) & 1);
+        const vec3 gradient = normalize(cloudNoiseLattice(cell + offset, period) * 2.0 - 1.0 + vec3(1.0e-4));
+        corners[corner] = dot(gradient, f - vec3(offset));
+    }
+    const float x0 = mix(mix(corners[0], corners[1], u.x), mix(corners[2], corners[3], u.x), u.y);
+    const float x1 = mix(mix(corners[4], corners[5], u.x), mix(corners[6], corners[7], u.x), u.y);
+    return mix(x0, x1, u.z) * 0.8 + 0.5;
+}
+
+vec2 cloudGrad2D(ivec2 cell, ivec2 period, uint salt) {
+    const ivec2 wrapped = ((cell % period) + period) % period;
+    const uint h = cloudNoiseHash(uvec3(uint(wrapped.x), uint(wrapped.y), salt));
+    const float angle = (float(h & 65535u) / 65536.0) * 6.28318530718;
+    return vec2(cos(angle), sin(angle));
+}
+
+float cloudPerlin2D(vec2 p, ivec2 period, uint salt) {
+    const vec2 scaled = p * vec2(period);
+    const ivec2 cell = ivec2(floor(scaled));
+    const vec2 f = scaled - vec2(cell);
+    const vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    const float c00 = dot(cloudGrad2D(cell + ivec2(0, 0), period, salt), f - vec2(0.0, 0.0));
+    const float c10 = dot(cloudGrad2D(cell + ivec2(1, 0), period, salt), f - vec2(1.0, 0.0));
+    const float c01 = dot(cloudGrad2D(cell + ivec2(0, 1), period, salt), f - vec2(0.0, 1.0));
+    const float c11 = dot(cloudGrad2D(cell + ivec2(1, 1), period, salt), f - vec2(1.0, 1.0));
+    return clamp(mix(mix(c00, c10, u.x), mix(c01, c11, u.x), u.y) * 0.78 + 0.5, 0.0, 1.0);
+}
+
+// Divergence-free 2D curl displacement of a periodic Perlin streamfunction:
+// curves straight filaments into jet-stream arcs, braids and hooked uncinus
+// tails without pinching or clumping.
+vec2 cloudCurl2D(vec2 p, ivec2 period, uint salt) {
+    const float eps = 1.0 / 512.0;
+    const float px1 = cloudPerlin2D(p + vec2(eps, 0.0), period, salt);
+    const float px0 = cloudPerlin2D(p - vec2(eps, 0.0), period, salt);
+    const float py1 = cloudPerlin2D(p + vec2(0.0, eps), period, salt);
+    const float py0 = cloudPerlin2D(p - vec2(0.0, eps), period, salt);
+    const vec2 grad = vec2(px1 - px0, py1 - py0) / (2.0 * eps);
+    return vec2(grad.y, -grad.x) / max(float(max(period.x, period.y)), 1.0);
+}
+
+// Tileable 2D Worley cell noise (smooth rounded puffs, 1 at cell centers, 0 at
+// seams) for organic dappled altocumulus and cirrocumulus cloudlets.
+float cloudWorley2D(vec2 p, ivec2 period, uint salt) {
+    const vec2 scaled = p * vec2(period);
+    const ivec2 cell = ivec2(floor(scaled));
+    const vec2 local = scaled - vec2(cell);
+    float nearest = 1.0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            const ivec2 off = ivec2(x, y);
+            const ivec2 wrapped = ((cell + off) % period + period) % period;
+            const uint h = cloudNoiseHash(uvec3(uint(wrapped.x), uint(wrapped.y), salt));
+            const vec2 jitter = vec2(float(h & 1023u), float((h >> 10u) & 1023u)) / 1023.0;
+            nearest = min(nearest, distance(local, vec2(off) + jitter));
+        }
+    }
+    return 1.0 - clamp(nearest, 0.0, 1.0);
+}
+
+// Soft, airy, highly-anisotropic silky cirrus fibre fBm along streamlines
+// (x along jet, y across jet): uses smooth multi-octave Perlin with only a
+// whisper of soft ridge modulation so high-res 1024x1024 cirrus looks like
+// real brushed ice silk rather than sharp wood-grain contour lines.
+float cloudFibrous2D(vec2 p, ivec2 basePeriod, uint salt) {
+    float sum = 0.0;
+    float norm = 0.0;
+    float amp = 0.5;
+    for (int octave = 0; octave < 6; ++octave) {
+        const ivec2 per = basePeriod << octave;
+        const float n = cloudPerlin2D(p, per, salt + uint(octave) * 17u);
+        const float softRidge = 1.0 - abs(2.0 * n - 1.0);
+        const float silk = mix(n, softRidge * softRidge, octave < 2 ? 0.22 : 0.08);
+        sum += amp * silk;
+        norm += amp;
+        amp *= 0.52;
+    }
+    return clamp(sum / norm, 0.0, 1.0);
+}
+
+void main() {
+    if (gl_LaunchSizeEXT.z == 1u) {
+        const ivec2 texel = ivec2(gl_LaunchIDEXT.xy);
+        const vec2 p = (vec2(texel) + 0.5) / vec2(gl_LaunchSizeEXT.xy);
+        // R: primary graceful sweeping cirrus fibratus / uncinus silk bands
+        // (gentle large-scale jet curvature ONLY — zero tight fingerprint curls).
+        const vec2 curl1 = 0.042 * cloudCurl2D(p, ivec2(1, 2), 11u)
+            + 0.016 * cloudCurl2D(p, ivec2(3, 3), 23u);
+        const vec2 q1 = p + curl1;
+        const float mainFibres = cloudFibrous2D(q1, ivec2(1, 9), 41u);
+        const float broadEnv = cloudPerlin2D(q1, ivec2(2, 4), 53u);
+        const float r = clamp(smoothstep(0.26, 0.78, mainFibres * (0.52 + 0.72 * broadEnv)), 0.0, 1.0);
+
+        // G: soft feathery fallstreak wisps and anvil ice striations.
+        const vec2 curl2 = 0.032 * cloudCurl2D(p + vec2(0.37, 0.61), ivec2(2, 2), 71u)
+            + 0.012 * cloudCurl2D(p, ivec2(4, 4), 83u);
+        const vec2 q2 = p + curl2;
+        const float fineFibres = cloudFibrous2D(q2, ivec2(2, 16), 97u);
+        const float softWhisp = cloudPerlin2D(q2 + vec2(0.17, 0.43), ivec2(4, 18), 113u);
+        const float g = clamp(smoothstep(0.24, 0.78, fineFibres * 0.72 + softWhisp * 0.32), 0.0, 1.0);
+
+        // B: soft pillowy dappled cloudlets with subtle broken gravity-wave
+        // organization (altocumulus stratiformis/undulatus & cirrocumulus).
+        const vec2 dapWarp = 0.038 * cloudCurl2D(p, ivec2(2, 2), 131u)
+            + 0.015 * cloudCurl2D(p, ivec2(4, 4), 149u);
+        const vec2 qw = p + dapWarp;
+        const float wCoarse = cloudWorley2D(qw, ivec2(6, 8), 163u);
+        const float wMid = cloudWorley2D(qw + vec2(0.31, 0.17), ivec2(12, 16), 179u);
+        const float wSoft = cloudPerlin2D(qw, ivec2(8, 10), 193u);
+        const float phasePerturb = 1.15 * (cloudPerlin2D(qw, ivec2(3, 3), 211u) - 0.5)
+            + 0.45 * (cloudPerlin2D(qw, ivec2(6, 6), 223u) - 0.5);
+        const float gentleWave = 0.76 + 0.24 * cos(6.2831853 * (4.0 * qw.y + phasePerturb));
+        const float dapple = (wCoarse * 0.46 + wSoft * 0.32 + wMid * 0.22) * gentleWave;
+        const float b = clamp(smoothstep(0.16, 0.84, dapple), 0.0, 1.0);
+
+        // A: macro synoptic jet-stream bands and smooth cirrostratus veil.
+        const vec2 macroWarp = 0.06 * cloudCurl2D(p, ivec2(1, 2), 229u)
+            + 0.02 * cloudCurl2D(p, ivec2(3, 3), 241u);
+        const vec2 qm = p + macroWarp;
+        float macro = 0.0;
+        float mNorm = 0.0;
+        float mAmp = 0.5;
+        for (int octave = 0; octave < 4; ++octave) {
+            macro += mAmp * cloudPerlin2D(qm, ivec2(2, 3) << octave, 257u + uint(octave) * 19u);
+            mNorm += mAmp;
+            mAmp *= 0.5;
+        }
+        const float a = clamp(smoothstep(0.18, 0.82, macro / mNorm), 0.0, 1.0);
+
+        imageStore(cloudHighNoiseImage, texel, vec4(r, g, b, a));
+        return;
+    }
+    const ivec3 voxel = ivec3(gl_LaunchIDEXT);
+    const vec3 p = (vec3(voxel) + 0.5) / float(gl_LaunchSizeEXT.x);
+    float perlin = 0.0;
+    float amplitude = 0.5;
+    for (int octave = 0; octave < 4; ++octave) {
+        perlin += amplitude * cloudPerlinNoise(p, 4 << octave);
+        amplitude *= 0.5;
+    }
+    perlin = clamp(perlin / 0.9375, 0.0, 1.0);
+    const float worley = cloudWorleySum(p, 4);
+    imageStore(cloudNoiseImage, voxel, vec4(
+        clamp(worley + perlin * (1.0 - worley) - (1.0 - perlin) * 0.5, 0.0, 1.0),
+        worley,
+        cloudWorleySum(p, 8),
+        cloudWorleySum(p, 16)));
+}
+#elif CLOUD_SHADOW
+// The parts the cloud map, the shadow volume and the far map are made by, and
+// the one this frame remakes when it remakes parts (frame/world_rt_clouds.h,
+// kWorldRtCloudShadowParts; the clouds' data, farShadow w).
+const int kCloudShadowParts = 4;
+
+int cloudShadowPart() {
+    return int(cameraHistory.visuals.clouds.farShadow.w);
+}
+
+// The noise's Perlin-Worley at `at` (in tiles), through a cubic B-spline
+// along its third axis, two trilinear reads weighted (Sigg and Hadwiger
+// 2005): the clock walks the clouds' field along that axis, and straight
+// between its texels' slices the clouds would cross-fade from one to the
+// next, turning at each, rather than change smoothly.
+float cloudFieldNoise(vec3 at) {
+    const float size = float(textureSize(cloudNoise, 0).y);
+    const float st = at.y * size - 0.5;
+    const float i = floor(st);
+    const float f = st - i;
+    const float w0 = (1.0 - f) * (1.0 - f) * (1.0 - f) / 6.0;
+    const float w1 = (4.0 - 6.0 * f * f + 3.0 * f * f * f) / 6.0;
+    const float w3 = f * f * f / 6.0;
+    const float g0 = w0 + w1;
+    const float h0 = (i - 0.5 + w1 / g0) / size;
+    const float h1 = (i + 1.5 + w3 / (1.0 - g0)) / size;
+    return mix(textureLod(cloudNoise, vec3(at.x, h1, at.z), 0.0).r, textureLod(cloudNoise, vec3(at.x, h0, at.z), 0.0).r,
+        g0);
+}
+
+// The cumulus' field where the air is at xz, for a day's regime: the
+// noise's Perlin-Worley over 24 km, which swells over cloudy country and
+// sinks over clear, and over 5 km, turned, whose swells the clouds gather in
+// and between, kilometres across and smaller, each at Spectra's size; each
+// drifting through the noise's third axis, once in 80 hours of the clouds'
+// clock the broad and 16 the narrow, far slower than the billows' rise, as a
+// cluster that faded in and out at their pace would pulse rather than live.
+// Each day's lie at that day's own place in it (salt).
+float cloudField(vec2 air, float salt, float clock, float size, float frontStrength, vec2 jetDir) {
+    air /= size;
+    const vec2 turned = mat2(0.8, -0.6, 0.6, 0.8) * air;
+    const float broad = cloudFieldNoise(vec3(air.x / 24000.0, 0.37 + salt + clock / 288000.0, air.y / 24000.0));
+    const float swells = cloudFieldNoise(vec3(turned.x / 5000.0, 0.71 + salt + clock / 57600.0, turned.y / 5000.0));
+    float field = 0.55 * broad + 0.45 * swells;
+    if (frontStrength > 0.001) {
+        const vec2 jetPerp = vec2(-jetDir.y, jetDir.x);
+        const vec2 jAir = vec2(dot(air, jetDir), dot(air, jetPerp));
+        const float front = textureLod(cloudHighNoise, jAir / 120000.0 + vec2(salt * 0.73, salt * 0.41), 2.0).a;
+        field += (front - 0.5) * 0.11 * frontStrength;
+    }
+    return clamp(field, 0.0, 1.0);
+}
+
+// The cloud map, each frame (world_rt_clouds.glsl): at each texel of the air
+// about the camera, for yesterday's regime's cumulus and today's, the
+// field's level less a half and how steeply it climbs (per km). A launch
+// shorter than the map remakes the rows whose index is the frame's part
+// modulo kCloudShadowParts.
+void cloudMakeMap(uvec2 texel, uvec2 launch) {
+    const uvec2 size = uvec2(imageSize(cloudMapImage));
+    if (launch.y < size.y) {
+        texel.y = texel.y * uint(kCloudShadowParts) + uint(cloudShadowPart());
+    }
+    const CloudParameters clouds = cloudParameters();
+    const float spacing = clouds.map.z / float(size.x);
+    const vec2 air = clouds.map.xy + (vec2(texel) + 0.5) * spacing;
+    const float frontStrength = clouds.sheetStyle.w;
+    const vec2 jetDir = clouds.jet.xy;
+    vec4 map = vec4(-0.5, 1.0, -0.5, 1.0);
+    for (int day = 0; day < 2; ++day) {
+        if (clouds.cumulus[day].z <= 0.0) {
+            continue;
+        }
+        const float salt = day == 0 ? clouds.days.x : clouds.days.y;
+        const float level = cloudField(air, salt, clouds.map.w, clouds.size, frontStrength, jetDir);
+        const vec2 climb = vec2(cloudField(air + vec2(20.0, 0.0), salt, clouds.map.w, clouds.size, frontStrength, jetDir),
+            cloudField(air + vec2(0.0, 20.0), salt, clouds.map.w, clouds.size, frontStrength, jetDir)) - level;
+        const vec2 texelMap = vec2(level - 0.5, length(climb) / 20.0 * 1000.0);
+        if (day == 0) {
+            map.xy = texelMap;
+        } else {
+            map.zw = texelMap;
+        }
+    }
+    imageStore(cloudMapImage, ivec2(texel), map);
+}
+
+// The clouds' shadow, each frame: from each voxel of the volume around the
+// camera, the optical depth toward the sun or the moon to the clouds' top;
+// launched one texel high over their image, the far map's and the ground
+// map's, from each point of the clouds' base through the whole layer;
+// launched one texel deep, the cloud map. A launch a quarter as deep as the
+// volume, or shallower than the far map, remakes the rows of it whose index
+// is the frame's part modulo kCloudShadowParts, and the ground's map whole.
+void main() {
+    if (gl_LaunchSizeEXT.z == 1u) {
+        cloudMakeMap(gl_LaunchIDEXT.xy, gl_LaunchSizeEXT.xy);
+        return;
+    }
+    const CloudParameters clouds = cloudParameters();
+    vec3 toBody;
+    cloudBodyLight(toBody);
+    ivec3 voxel = ivec3(gl_LaunchIDEXT);
+    if (gl_LaunchSizeEXT.y == 1u) {
+        // The far map on the image's left, a square as wide as the image is
+        // high; the ground's the square to its right, from the top.
+        const ivec2 image = imageSize(cloudFarShadowImage);
+        const int far = image.y;
+        const bool groundMap = voxel.x >= far;
+        const int side = groundMap ? image.x - far : far;
+        if (!groundMap && int(gl_LaunchSizeEXT.z) < far) {
+            if (voxel.z * kCloudShadowParts >= far) {
+                return;
+            }
+            voxel.z = voxel.z * kCloudShadowParts + cloudShadowPart();
+        }
+        if (voxel.z >= side) {
+            return;
+        }
+        const vec3 corner = groundMap ? clouds.groundCorner : clouds.farCorner;
+        const ivec2 cell = ivec2(voxel.x - (groundMap ? far : 0), voxel.z);
+        const vec2 at = corner.xz + (vec2(cell) + 0.5) / float(side) * corner.y;
+        const vec3 base = vec3(at.x, kSeaLevel + clouds.base, at.y);
+        const vec3 toward = normalize(vec3(toBody.x, max(toBody.y, 1.0e-3), toBody.z));
+        const float span = min((clouds.top - clouds.base) / toward.y, 40000.0);
+        float depth = 0.0;
+        float occupiedTop = 0.0;
+        if (span > 0.0) {
+            for (int step = 0; step < 32; ++step) {
+                const vec3 p = base + toward * (span * (float(step) + 0.5) / 32.0);
+                const float rho = cloudDensity(clouds, p, kCloudCoarse, span / 64.0);
+                depth += rho;
+                if (rho > 0.0) occupiedTop = cloudAltitude(p) + toward.y * (span / 64.0);
+            }
+        }
+        vec4 shadow = cloudShadowTexel(depth * clouds.extinction * span / 32.0);
+        shadow.z = iceTransmission(clouds, base, toward, corner.y / float(side));
+        // Filter height only among occupied columns. Interpolating
+        // absolute altitude with a clear texel at zero lowered a bank
+        // by kilometres at grazing angles.
+        shadow.w = max(occupiedTop - clouds.base, 0.0) * (1.0 - shadow.y);
+        imageStore(cloudFarShadowImage, voxel.xz, shadow);
+        return;
+    }
+    const ivec3 volume = imageSize(cloudShadowImage);
+    if (int(gl_LaunchSizeEXT.z) < volume.z) {
+        voxel.z = voxel.z * kCloudShadowParts + cloudShadowPart();
+    }
+    const vec2 xz = clouds.shadowCorner.xz + (vec2(voxel.xz) + 0.5) / vec2(volume.xz) * clouds.shadowCorner.y;
+    const float h = (float(voxel.y) + 0.5) / float(volume.y);
+    const vec3 p = vec3(xz.x, kSeaLevel + clouds.base + h * (clouds.top - clouds.base), xz.y);
+    // Light from near the horizon crosses at most 40 km of the layer.
+    const vec3 toward = normalize(vec3(toBody.x, max(toBody.y, 1.0e-3), toBody.z));
+    const float span = min((kSeaLevel + clouds.top - p.y) / toward.y, 40000.0);
+    // At grazing angles, scaling every interval to the top of the
+    // cloud layer slides distant samples across whole billows as the
+    // sun moves. Anchor those intervals in metres to the shadow voxel.
+    // Only the final interval shortens at the top.
+    const float stride = min(span / 16.0, 512.0);
+    const int count = max(16, int(ceil(span / 512.0)));
+    float depth = 0.0;
+    for (int step = 0; step < count; ++step) {
+        const float start = float(step) * stride;
+        const float ds = min(stride, span - start);
+        const vec3 samplePos = p + toward * (start + 0.5 * ds);
+        depth += ds * cloudDensity(clouds, samplePos, kCloudCoarse, 0.5 * ds);
+    }
+    imageStore(cloudShadowImage, voxel, cloudShadowTexel(depth * clouds.extinction));
+}
+#elif CLOUD_ENV
+// The sky and its clouds from the camera in every direction, every second or
+// fourth column each frame (the part the clouds' parameters name, by the
+// parts the launch's width makes; a launch of all of them makes it whole):
+// each part of the azimuth holds as much cloudy sky as the others, where the
+// upper half of the rows alone had cost 0.59 ms and
+// the lower 0.02, and every other row made rays apart in elevation share a
+// tile, at 0.22 ms more a frame. After the clouds' shadow: what the paths'
+// rays past the camera's and the radiance cache's update see where they
+// leave the scene (cloudEnvironmentRadiance), and the heights its clouds
+// hide it at. Its clouds are marched from a fixed offset, so the map holds
+// still while the view does. The map holds the clouds' own light alone, as
+// half floats keep it, over the sky cube RTXPT's paths see past them
+// (shaders/rtxpt/minecraft_clouds.hlsli, CloudedSky).
+// A texel is marched by kCloudLanes lanes together (world_rt_clouds.glsl),
+// the launch one dimension long so that a subgroup holds consecutive launch
+// indices, a row's texels one after another, rays of one elevation sharing a
+// subgroup.
+void main() {
+    const ivec2 size = imageSize(cloudEnvironmentImage);
+    const uint columns = gl_LaunchSizeEXT.x / (uint(kCloudLanes) * uint(size.y));
+    // A subgroup holds one aligned block of the launch's indices, in whatever
+    // order: its lowest index and the lane's own place in the subgroup name
+    // the lane's index, and with it its texel, so that a texel's lanes are
+    // neighbours in the subgroup, which the cooperation needs.
+    const uint texelIndex = (subgroupMin(gl_LaunchIDEXT.x) + gl_SubgroupInvocationID) / uint(kCloudLanes);
+    // A launch of a part of the columns remakes every parts-th, from the
+    // frame's part on.
+    const uint parts = uint(size.x) / columns;
+    const uvec2 pixel = uvec2((texelIndex % columns) * parts + cloudEnvironmentPart() % parts, texelIndex / columns);
+    const vec3 direction = cloudEnvironmentDirection((vec2(pixel) + 0.5) / vec2(size));
+    // The map keeps the clouds' own light alone, and needs the sky only where
+    // they haze toward it (traceClouds, a negative sky). Pass unbounded sky
+    // reach (1e9) so distant cloud seas and sheets match OVERLAY in reflections
+    // and WorldEdgeFog.
+    const CloudSample clouds = traceClouds(pc.cameraOrigin.xyz, direction, 1.0e9, kCloudStepsEnvironment,
+        vec3(-1.0), 0.5, true);
+    const vec3 light = min(clouds.radiance, vec3(65000.0));
+    // Every lane of the texel holds the same march; its first lane stores it.
+    if (gl_SubgroupInvocationID % uint(kCloudLanes) == 0u) {
+        imageStore(cloudEnvironmentImage, ivec2(pixel), vec4(light, clouds.transmittance));
+        imageStore(cloudEnvironmentHeightImage, ivec2(pixel), vec4(clouds.height, 0.0, 0.0));
+    }
+}
+#elif OVERLAY
+// What the camera sees before RTXPT's paths' first hits (GOAL.md G6), laid
+// over the radiance they leave. First the clouds in front of whatever each
+// camera ray met, the sky or the ground below a camera above them or in
+// them, marched at every render pixel out to its first hit, as the 10/6
+// build drew them, from a start jittered per pixel and frame, which Ray
+// Reconstruction resolves. Marched by twos from 10-10, through each block's
+// middle and spread over its pixels, they had shown at a quarter of the
+// render's resolution, soft at 4K. Then the haze out to the first hit, which
+// a camera in water does not see. The transparency layer is RTXPT's sheets
+// pass's (shaders/rtxpt/minecraft_particle_sheets.hlsl).
+
+// High cloud quality (cameraHistory.visuals.quality.w 1, or 2 where the
+// clouds' view holds the last frame's): a compute pass before this launch
+// (world_rt_cloud_march.comp) marches one pixel of each 2 x 2 block, each of
+// the four in turn, diagonals first; the launch over every pixel lays them
+// into the view's history, carried from the last frame along each pixel's
+// clouds and held within the range of the samples about it, so that each
+// pixel's clouds are the mean of its samples over the frames, as Ray
+// Reconstruction would have made them, without the grain of a sample held
+// four frames (the 10-28 quarter's). Where the history has nothing for the
+// pixel, the samples about it stand in.
+bool cloudViewQuarter() {
+    return cameraHistory.visuals.quality.w != 0;
+}
+
+// A block's sample as a pixel whose ray ends at firstHit sees it: none
+// where its clouds begin past that.
+vec4 cloudSampleSeen(ivec2 block, float firstHit, out float front) {
+    front = imageLoad(cloudSampleDepths, block).x;
+    if (front < firstHit) {
+        return imageLoad(cloudSamples, block);
+    }
+    front = kSkyDistance;
+    return vec4(0.0, 0.0, 0.0, 1.0);
+}
+
+// The history at uv, Catmull-Rom over 4 x 4 texels in 9 bilinear taps
+// (Pettineo 2016, "An HLSL function for sampling a 2D texture with
+// Catmull-Rom filtering"): a bilinear tap each frame would blur the clouds
+// a little more every frame they are carried.
+vec4 cloudHistoryAt(vec2 uv) {
+    const vec2 size = vec2(textureSize(cloudHistory, 0));
+    const vec2 at = uv * size;
+    const vec2 texel1 = floor(at - 0.5) + 0.5;
+    const vec2 f = at - texel1;
+    const vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    const vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    const vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    const vec2 w3 = f * f * (-0.5 + 0.5 * f);
+    const vec2 w12 = w1 + w2;
+    const vec2 uv0 = (texel1 - 1.0) / size;
+    const vec2 uv12 = (texel1 + w2 / w12) / size;
+    const vec2 uv3 = (texel1 + 2.0) / size;
+    return textureLod(cloudHistory, vec2(uv0.x, uv0.y), 0.0) * w0.x * w0.y
+        + textureLod(cloudHistory, vec2(uv12.x, uv0.y), 0.0) * w12.x * w0.y
+        + textureLod(cloudHistory, vec2(uv3.x, uv0.y), 0.0) * w3.x * w0.y
+        + textureLod(cloudHistory, vec2(uv0.x, uv12.y), 0.0) * w0.x * w12.y
+        + textureLod(cloudHistory, vec2(uv12.x, uv12.y), 0.0) * w12.x * w12.y
+        + textureLod(cloudHistory, vec2(uv3.x, uv12.y), 0.0) * w3.x * w12.y
+        + textureLod(cloudHistory, vec2(uv0.x, uv3.y), 0.0) * w0.x * w3.y
+        + textureLod(cloudHistory, vec2(uv12.x, uv3.y), 0.0) * w12.x * w3.y
+        + textureLod(cloudHistory, vec2(uv3.x, uv3.y), 0.0) * w3.x * w3.y;
+}
+
+// The share of a pixel's own sample in what it lays: its history holds the
+// samples of the frames before, carried.
+const float kCloudViewBlend = 1.0 / 3.0;
+
+// The launch over every pixel at High cloud quality: the pixel's clouds
+// (direction its ray, firstHit where it meets the scene), written as the
+// view's next state.
+vec4 overlayCloudsResolved(uvec2 pixel, uvec2 renderSize, float firstHit, vec3 direction, out float outFront) {
+    const float reach = min(firstHit, kSkyDistance);
+    vec4 resolved = vec4(0.0, 0.0, 0.0, 1.0);
+    float resolvedFront = kSkyDistance;
+    float resolvedReach = 0.0;
+    if (cameraHistory.visuals.info.x == 0 && firstHit != kFirstHitDebug) {
+        const ivec2 block = ivec2(pixel / 2u);
+        const ivec2 lastBlock = ivec2((renderSize + 1u) / 2u) - 1;
+        const uvec2 marchedPixel = min(cloudViewPixel(uvec2(block)), renderSize - 1u);
+        const bool marched = all(equal(marchedPixel, pixel));
+        // The samples about the pixel: their range bounds the history.
+        vec4 low = vec4(1.0e30);
+        vec4 high = vec4(-1.0e30);
+        for (int y = -1; y <= 1; ++y) {
+            for (int x = -1; x <= 1; ++x) {
+                float front;
+                const vec4 seen = cloudSampleSeen(clamp(block + ivec2(x, y), ivec2(0), lastBlock), firstHit, front);
+                low = min(low, seen);
+                high = max(high, seen);
+            }
+        }
+        // The pixel's own sample, or the four about it, bilinearly over the
+        // grid this frame's samples lie on.
+        vec4 current = vec4(0.0);
+        float currentFront = kSkyDistance;
+        if (marched) {
+            current = cloudSampleSeen(block, firstHit, currentFront);
+        } else {
+            const vec2 at = (vec2(pixel) - vec2(cloudViewPixel(uvec2(0u)))) * 0.5;
+            const ivec2 base = ivec2(floor(at));
+            const vec2 f = at - vec2(base);
+            for (int corner = 0; corner < 4; ++corner) {
+                const ivec2 offset = ivec2(corner & 1, corner >> 1);
+                const float weight = (offset.x == 1 ? f.x : 1.0 - f.x) * (offset.y == 1 ? f.y : 1.0 - f.y);
+                // Axis-aligned neighbours have two zero-weight taps. Their
+                // depths must not pull the reprojection onto another bank.
+                if (weight == 0.0) continue;
+                float front;
+                current += weight * cloudSampleSeen(clamp(base + offset, ivec2(0), lastBlock), firstHit, front);
+                currentFront = min(currentFront, front);
+            }
+        }
+        resolved = current;
+        resolvedFront = currentFront;
+        resolvedReach = reach;
+        // Where the pixel's clouds were in the last frame: along its ray at
+        // the samples' front, else a few kilometres out; their texel there
+        // holds content at its centre less the last frame's jitter.
+        if (cameraHistory.visuals.quality.w == 2 && cameraHistory.flags.x != 0) {
+            const float distance = currentFront < kSkyDistance ? currentFront : 4000.0;
+            const vec3 shift = (pc.cameraOrigin.xyz - cameraHistory.previousOrigin.xyz)
+                - vec3(cameraHistory.visuals.weather.displacement.x, 0.0, cameraHistory.visuals.weather.displacement.y);
+            const vec3 previousVector = shift + direction * distance;
+            const float previousZ = dot(previousVector, cameraHistory.previousForward.xyz);
+            if (previousZ > 0.0001) {
+                const float previousTanHalfFov = tan(radians(max(cameraHistory.previousForward.w, 1.0)) * 0.5);
+                const float previousAspect = max(cameraHistory.previousOrigin.w, 0.01);
+                const vec2 previousUv = vec2(
+                    dot(previousVector, cameraHistory.previousRight.xyz)
+                        / (previousZ * previousTanHalfFov * previousAspect),
+                    -dot(previousVector, cameraHistory.previousUp.xyz) / (previousZ * previousTanHalfFov));
+                const vec2 at = (previousUv * 0.5 + 0.5) * vec2(renderSize) + cameraHistory.previousJitter.xy;
+                // Clear of the render's edge by the filter's reach, and
+                // reaching as far as this pixel's ray does: a tree that moved
+                // off the sky leaves the sky behind it with no history.
+                if (all(greaterThanEqual(at, vec2(2.0))) && all(lessThanEqual(at, vec2(renderSize) - 2.0))) {
+                    const vec2 depths = texelFetch(cloudHistoryDepths, ivec2(at), 0).xy;
+                    // A thin edge can alternate between two cloud layers as the
+                    // sample pattern rotates. On sky, keep history when both
+                    // layers project within half a pixel: camera translation
+                    // (m) times inverse-depth difference (1/m) times focal
+                    // length (pixels). Rotation is already in previousUv.
+                    const bool sameFront = abs(depths.x - currentFront) < max(35.0, currentFront * 0.12);
+                    const float previousDistance = depths.x < kSkyDistance ? depths.x : 4000.0;
+                    const float disparity = length(shift) * abs(previousDistance - distance)
+                        * float(renderSize.y) / max(2.0 * previousTanHalfFov * previousDistance * distance, 1.0);
+                    const bool stableSky = reach == kSkyDistance && depths.y == kSkyDistance && disparity < 0.5;
+                    if ((sameFront || stableSky) && depths.y >= min(reach, distance) * 0.99) {
+                        // Where the samples about the pixel are one value, as in
+                        // clear sky or on ground that lies before every cloud
+                        // about it, the history is held to that value whatever
+                        // it holds: its nine taps are left out.
+                        const vec4 history = all(equal(low, high))
+                            ? low
+                            : clamp(cloudHistoryAt(at / vec2(textureSize(cloudHistory, 0))), low, high);
+                        resolved = marched ? mix(history, current, kCloudViewBlend) : history;
+                        // If the current sample missed a wisp still contributing
+                        // radiance, retain its depth until it leaves the bounds.
+                        resolvedFront = marched && currentFront < kSkyDistance ? currentFront
+                            : resolved.a < 1.0 ? min(depths.x, currentFront) : kSkyDistance;
+                    }
+                }
+            }
+        }
+        // None where the clouds begin past the pixel's first hit.
+        if (!(resolvedFront < firstHit)) {
+            resolved = vec4(0.0, 0.0, 0.0, 1.0);
+        }
+    }
+    imageStore(cloudResolved, ivec2(pixel), resolved);
+    imageStore(cloudResolvedDepths, ivec2(pixel), vec4(resolvedFront, resolvedReach, 0.0, 0.0));
+    outFront = resolvedFront;
+    return resolved;
+}
+
+void main() {
+#if RADSER2_GPU_COST
+    const uvec2 gpuCostStart = gpuCostClock();
+#endif
+    const uvec2 pixel = gl_LaunchIDEXT.xy;
+    const uvec2 size = gl_LaunchSizeEXT.xy;
+    const vec2 samplePosition = vec2(pixel) + vec2(0.5) - cameraHistory.currentJitter.xy;
+    const vec3 origin = pc.cameraOrigin.xyz;
+    const vec3 direction = cameraDirection(samplePosition, vec2(size));
+    const vec4 traced = imageLoad(outImage, ivec2(pixel));
+    const bool hit = traced.a >= 0.0;
+    const float firstHit = hit ? traced.a : -traced.a - 1.0;
+    const bool cameraInWater = cameraHistory.visuals.info.x != 0;
+    vec3 radiance = traced.rgb;
+    float cloudFront = kSkyDistance;
+    const vec4 clouds = cloudViewQuarter() ? overlayCloudsResolved(pixel, size, firstHit, direction, cloudFront)
+                                           : overlayClouds(pixel, vec2(size), firstHit, cloudFront);
+    if (firstHit != kFirstHitDebug && !cameraInWater) {
+        float totalTransmittance = clouds.a;
+        vec3 combinedRadiance = radiance;
+        // High-altitude ice clouds (cirrus, cirrostratus, cirrocumulus) run at
+        // native full render resolution behind volumetric low/mid clouds so
+        // delicate hairlines stay razor-sharp without quarter-res blur,
+        // parallax ghosting, or RG16F 65.5 km horizon clipping.
+        if (clouds.a > 0.005 && (!hit || firstHit >= 3000.0)) {
+            const vec4 highClouds = traceHighClouds(origin, direction, firstHit, vec3(-1.0));
+            combinedRadiance = highClouds.rgb + highClouds.a * combinedRadiance;
+            totalTransmittance *= highClouds.a;
+        }
+        radiance = clouds.rgb + clouds.a * combinedRadiance;
+        // Sky crepuscular rays: volumetric sunlit/shadowed air shafts below
+        // broken cloud layers on unoccluded sky rays.
+        if (!hit && cameraHistory.visuals.clouds.air.w > cameraHistory.visuals.clouds.air.z) {
+            radiance = max(radiance + cloudCrepuscularShafts(origin, direction, cloudFront), vec3(0.0));
+        }
+        if (!hit) {
+            const vec3 albedo = imageLoad(outDiffuseAlbedo, ivec2(pixel)).rgb;
+            imageStore(outDiffuseAlbedo, ivec2(pixel), vec4(albedo,
+                (1.0 - totalTransmittance) * cameraHistory.sky.pragueView.w));
+        }
+    }
+    // Volumetric rain/snow curtains & rainbows (veil) and haze/morning valley
+    // fog go into outImage under Ray Reconstruction so silhouettes stay crisp.
+    // Near-camera raindrops and snowflakes go into outTransparency (when
+    // realtime RR/present overlays it) so DLSS-RR never smears fast streaks.
+    vec4 weatherVeil = vec4(0.0);
+    vec4 weatherDrops = vec4(0.0);
+    vec3 previousDrop = vec3(0.0);
+    if (firstHit != kFirstHitDebug && !cameraInWater) {
+        const WorldRtWeatherGpuData weather = cameraHistory.visuals.weather;
+        if (weather.precipitation.x > 0.0 || weather.precipitation.y > 0.0 || weather.extinction.z > 0.0) {
+            const float pixelAngle = 2.0 * tan(radians(max(pc.cameraForward.w, 1.0)) * 0.5) / float(size.y);
+            weatherOverlay(origin, direction, firstHit, pixelAngle, weatherDrops, weatherVeil, previousDrop);
+        }
+    }
+    radiance = finiteRadiance(weatherVeil.rgb) + (1.0 - clamp(weatherVeil.a, 0.0, 1.0)) * finiteRadiance(radiance);
+    vec4 medium = vec4(0.0);
+    if (firstHit != kFirstHitDebug && !cameraInWater
+        && (firstHit < kSkyDistance || cameraHistory.visuals.weather.air.y > 0.0)) {
+        const uint frameIndex = uint(max(cameraHistory.presentTiming.y, 0.0));
+        uint seed = hashSeed(pixel.x * 7919u + pixel.y * 104729u + hashSeed(frameIndex) + 6151u);
+        const float u = nextRandom(seed);
+        const float behind = dot(finiteRadiance(radiance), vec3(0.2126, 0.7152, 0.0722));
+        medium = hazeOverlay(origin, direction, firstHit, firstHit < kSkyDistance, u, behind, nextRandom(seed));
+    }
+    radiance = finiteRadiance(medium.rgb) + (1.0 - clamp(medium.a, 0.0, 1.0)) * finiteRadiance(radiance);
+    if (weatherDrops.a > 0.0 || max(weatherDrops.r, max(weatherDrops.g, weatherDrops.b)) > 0.0) {
+        const vec4 dropClean = vec4(finiteRadiance(weatherDrops.rgb), clamp(weatherDrops.a, 0.0, 1.0));
+        if (cameraHistory.visuals.info.z != 0) {
+            const vec4 prevSheet = imageLoad(outTransparency, ivec2(pixel));
+            const vec4 merged = vec4(
+                dropClean.rgb + (1.0 - dropClean.a) * prevSheet.rgb,
+                dropClean.a + (1.0 - dropClean.a) * prevSheet.a);
+            imageStore(outTransparency, ivec2(pixel), merged);
+            // RR motion in render pixels, previous minus current, without jitter.
+            // Keep the particle guide where it contributes more than the rain.
+            const float z = dot(previousDrop, cameraHistory.previousForward.xyz);
+            if (z > 0.0 && cameraHistory.flags.x != 0 && dropClean.a > (1.0 - dropClean.a) * prevSheet.a) {
+                const vec2 previous = vec2(dot(previousDrop, cameraHistory.previousRight.xyz)
+                    / max(cameraHistory.previousOrigin.w, 0.01), -dot(previousDrop, cameraHistory.previousUp.xyz))
+                    / (z * tan(radians(max(cameraHistory.previousForward.w, 1.0)) * 0.5));
+                const vec2 motion = (previous * 0.5 + 0.5) * vec2(size) - samplePosition;
+                imageStore(outTransparencyMotion, ivec2(pixel), vec4(motion, 0.0, 0.0));
+            }
+        } else {
+            radiance = dropClean.rgb + (1.0 - dropClean.a) * radiance;
+        }
+    }
+    imageStore(outImage, ivec2(pixel), vec4(radiance, hit ? 1.0 : 0.0));
+#if RADSER2_GPU_COST
+    gpuCostAdd(pixel, kGpuCostCloudsView, gpuCostStart);
+#endif
+}
+#elif SKY_CONSTANTS
+// The frame's sky constants (world_rt_sky.glsl), worked out once, before
+// every pass that reads them.
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer SkyConstants {
+    float values[];
+};
+
+void main() {
+    if (cameraHistory.sky.pragueTables.z == 0u) {
+        return;
+    }
+    SkyConstants constants = SkyConstants(cameraHistory.sky.pragueTables.xy);
+    const uint base = cameraHistory.sky.pragueTables.z;
+    const vec3 zenith = skyRadiance(vec3(0.0, 1.0, 0.0));
+    const vec3 sun = cameraHistory.sky.sunIlluminance.x * transmittedSunlight(cameraHistory.sky.sunDirection.xyz);
+    const vec3 moon = cameraHistory.sky.moonIlluminance.x * transmittedSunlight(cameraHistory.sky.moonDirection.xyz);
+    const vec3 dome = domeSkyRadianceSampled();
+    const vec3 sunwardHorizon = horizonSkyRadianceSampled(cameraHistory.sky.sunDirection.xyz, 1.0);
+    const vec3 antiSolarHorizon = horizonSkyRadianceSampled(cameraHistory.sky.sunDirection.xyz, -1.0);
+    const float cloudHaze = cameraHistory.visuals.clouds.optics2.y;
+    const vec3 cloudSunMid = bodyLightAtAltitude(
+        cameraHistory.sky.sunDirection, cameraHistory.sky.sunIlluminance, 4.0, cloudHaze);
+    const vec3 cloudSunHigh = bodyLightAtAltitude(
+        cameraHistory.sky.sunDirection, cameraHistory.sky.sunIlluminance, 10.0, cloudHaze);
+    for (uint channel = 0u; channel < 3u; ++channel) {
+        constants.values[base + kSkyConstantZenith + channel] = zenith[channel];
+        constants.values[base + kSkyConstantSun + channel] = sun[channel];
+        constants.values[base + kSkyConstantMoon + channel] = moon[channel];
+        constants.values[base + kSkyConstantDome + channel] = dome[channel];
+        constants.values[base + kSkyConstantSunwardHorizon + channel] = sunwardHorizon[channel];
+        constants.values[base + kSkyConstantAntiSolarHorizon + channel] = antiSolarHorizon[channel];
+        constants.values[base + kSkyConstantCloudSunMid + channel] = cloudSunMid[channel];
+        constants.values[base + kSkyConstantCloudSunHigh + channel] = cloudSunHigh[channel];
+    }
+}
+#elif PARTICLE_LIGHT
+// The particle light pass: one thread per particle sheet, before the trace.
+void main() {
+    const int quad = int(gl_LaunchIDEXT.x);
+    const SectionHitEntry row = sectionEntries[kParticleSheetCustomIndex];
+    if (quad >= row.quadCount) {
+        return;
+    }
+    ParticleQuadRecords records = particleRecords(row);
+    records.v[quad].light = vec4(particleLight(records.v[quad]), 0.0);
+}
+#endif

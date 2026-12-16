@@ -1,0 +1,13 @@
+{
+  "schema": "radser2.offlineEngineFluidReference.v1",
+  "minecraft": "26.4",
+  "dataVersion": 5136,
+  "generator": "mod/src/test/java/renderer/host/FluidStateReferenceTestMain.java",
+  "source": "pinned Minecraft FluidState#getOwnHeight and actual Block.BLOCK_STATE_REGISTRY; product code never loads fixture",
+  "count": 14440,
+  "fallingStates": {
+    "minecraft:water": 8,
+    "minecraft:lava": 8
+  },
+  "sha256": "f74f45328fe927ea2a2435e6b392992d6d231477d3ce7b879b409f2a8b5e67ff"
+}

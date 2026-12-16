@@ -1,0 +1,42 @@
+// The bench's burst (frame/world_rt_reference.h): the luminance of what each
+// frame shows, Ray Reconstruction's output in the trace's units, averaged
+// over the burst's frames as a running mean, which the bench measures against
+// the converged reference.
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba32f) uniform readonly image2D shown;
+layout(set = 0, binding = 1, r32f) uniform image2D mean;
+// Ray Reconstruction's transparency layer, premultiplied, at the shown
+// extent while overlay says so: the present pass lays it over a bare trace
+// whose overlay went there for Ray Reconstruction, which then did not run.
+layout(set = 0, binding = 2, rgba32f) uniform readonly image2D transparency;
+
+// BurstPush in frame/world_rt_reference.cpp.
+layout(push_constant) uniform BurstPush {
+    uvec2 size;
+    // The frames already in the mean; 0 starts it afresh.
+    uint frames;
+    // 1 to lay the transparency layer over what is shown, as the present
+    // pass does.
+    uint overlay;
+} pc;
+
+// Rec. 709's luminance weights, as native/src/material/cie_colour.cpp has them.
+const vec3 kLuminance = vec3(0.2126, 0.7152, 0.0722);
+
+void main() {
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(uvec2(pixel), pc.size))) {
+        return;
+    }
+    vec3 radiance = imageLoad(shown, pixel).rgb;
+    if (pc.overlay != 0u) {
+        const vec4 layer = imageLoad(transparency, pixel);
+        radiance = max(radiance, vec3(0.0)) * (1.0 - clamp(layer.a, 0.0, 1.0)) + max(layer.rgb, vec3(0.0));
+    }
+    const float luminance = dot(radiance, kLuminance);
+    const float before = pc.frames == 0u ? luminance : imageLoad(mean, pixel).r;
+    imageStore(mean, pixel, vec4(before + (luminance - before) / float(pc.frames + 1u)));
+}

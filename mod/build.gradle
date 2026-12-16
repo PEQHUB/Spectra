@@ -1,0 +1,259 @@
+base {
+    archivesName = "renderer-client"
+}
+
+dependencies {
+    // The bridge is a separate Fabric mod in the development runtime. It is
+    // deliberately not bundled into the renderer artifact.
+    runtimeOnly project(path: ':bridge', configuration: 'runtimeElements')
+    // The Fabric API modules the mod uses, and what they need, nested in its
+    // jar (jar-in-jar) at the versions of Fabric API ${fabric_version}: a
+    // player installs Fabric Loader and this jar, nothing else. Beside a full
+    // Fabric API, the loader takes the newer copy of each module.
+    rootProject.fabricApiModules.each {
+        include fabricApi.module(it, rootProject.fabric_version)
+    }
+    // Fabric's renderer API, compiled against but neither nested nor needed:
+    // a player's full Fabric API carries it, and then block models come as its
+    // meshes (FabricMeshFrameCollector); without it that class never loads.
+    // Alone, as the nested modules: its Maven file lists Fabric API's
+    // transitive access wideners.
+    compileOnly(fabricApi.module("fabric-renderer-api-v1", rootProject.fabric_version)) {
+        transitive = false
+    }
+}
+
+loom {
+    runs {
+        client {
+            client()
+            name("RADSER2 Fabric Dev")
+            runDir("../.tmp/fabric-dev")
+            // ZGC: G1's young and remark pauses (5-25 ms, ~40 per bench run)
+            // were the largest frame spikes; ZGC's pauses stay under a
+            // millisecond. A fixed heap, committed and touched at launch,
+            // does not grow during a run or fault its pages in for the first
+            // time in a frame (Windows can still trim them), and at 8 GB ZGC
+            // runs half as many collections as at 4 GB. Compact object headers
+            // shrink an object's header from 12 to 8 bytes.
+            vmArgs("-Xms8G", "-Xmx8G", "-XX:+UseZGC", "-XX:+AlwaysPreTouch", "-XX:+UseCompactObjectHeaders")
+            // Fixed offline name so the player (inventory, position, game mode)
+            // persists across dev launches instead of respawning as PlayerNNN.
+            programArgs("--username", "RADSER2Dev")
+            ideConfigGenerated(true)
+        }
+    }
+}
+
+tasks.named("runClient") {
+    dependsOn(":bridge:jar")
+    // Dev-only bench mode (tools/bench.ps1): -Pradser2.bench=<route> and
+    // -Pradser2.benchOut=<dir> become system properties of the game, as does
+    // the presentation switch -Pradser2.present. Output, Reflex, frame
+    // generation and Ray Reconstruction's mode are bench-only overrides, as is
+    // the world a load route opens from the title screen.
+    def benchOnly = ["radser2.output", "radser2.reflex", "radser2.frameGeneration", "radser2.rayReconstruction",
+        "radser2.benchSet", "radser2.vanillaReference", "radser2.benchOpen", "radser2.benchSeed"]
+    ["radser2.bench", "radser2.benchOut", "radser2.present"].plus(benchOnly).each { name ->
+        def value = project.findProperty(name)
+        if (value != null && (!benchOnly.contains(name) || project.hasProperty("radser2.bench"))) {
+            systemProperty(name, value.toString())
+        }
+    }
+    // Bench runs also log every GC pause and safepoint into the run
+    // directory; tools/bench.ps1 moves the log next to summary.json. Every
+    // safepoint that takes over 10 ms to reach also lists the threads that
+    // had not reached it.
+    if (project.hasProperty("radser2.bench")) {
+        jvmArgs("-Xlog:gc,safepoint:file=bench-gc.log:uptime,level,tags:filecount=0",
+            "-XX:+SafepointTimeout", "-XX:SafepointTimeoutDelay=10")
+        // -Pradser2.jfr=<run dir> (tools/bench.ps1 -Jfr): Java Flight
+        // Recorder with the run's jfr-1ms.jfc, into its game.jfr; samples
+        // between safepoints name the method they landed in, not the last
+        // safepoint's.
+        def jfr = project.findProperty("radser2.jfr")
+        if (jfr != null) {
+            jvmArgs("-XX:+UnlockDiagnosticVMOptions", "-XX:+DebugNonSafepoints",
+                "-XX:StartFlightRecording=settings=${jfr}/jfr-1ms.jfc,filename=${jfr}/game.jfr,dumponexit=true")
+        }
+    }
+}
+
+// A release jar booted as a player's launcher boots it: Minecraft and Fabric
+// Loader in production, with that jar alone (no Fabric API, no bridge), in
+// its own game directory, .tmp/release-client. -Pradser2.releaseJar=<jar>,
+// the one tools/release.ps1 writes. The JVM arguments are the Minecraft
+// launcher's defaults with the 8 GB README.md asks players to give it.
+tasks.register("runReleaseClient", net.fabricmc.loom.task.prod.ClientProductionRunTask) {
+    def releaseJar = project.findProperty("radser2.releaseJar")
+    mods.setFrom(releaseJar == null ? files() : files(releaseJar.toString()))
+    runDir.set(rootProject.layout.projectDirectory.dir(".tmp/release-client"))
+    jvmArgs.addAll("-Xmx8G", "-XX:+UnlockExperimentalVMOptions", "-XX:+UseG1GC", "-XX:G1NewSizePercent=20",
+        "-XX:G1ReservePercent=20", "-XX:MaxGCPauseMillis=50", "-XX:G1HeapRegionSize=32M")
+    programArgs.addAll("--username", "RADSER2Dev")
+    doFirst {
+        if (releaseJar == null) throw new GradleException("runReleaseClient needs -Pradser2.releaseJar=<jar>")
+    }
+}
+
+def generatedNativeHeaderDir = file("${projectDir}/src/main/native/include")
+
+compileJava {
+    options.compilerArgs += ["-h", generatedNativeHeaderDir.absolutePath]
+    outputs.dir(generatedNativeHeaderDir)
+}
+
+// A release build (tools/build.ps1 -Release) installs its own DLL, built with
+// no path of the machine that built it, in its native tree; the jar takes
+// that one in place of the development DLL in src/main/resources.
+def releaseNative = project.findProperty("radser2.releaseNative")
+if (releaseNative != null) {
+    def developmentDll = file("src/main/resources/renderer_runtime.dll")
+    tasks.named("processResources") {
+        // By the file's own path: a parent spec's exclude also filters the
+        // child spec that adds the release DLL.
+        exclude { element -> element.file == developmentDll }
+        from(releaseNative.toString()) {
+            include("renderer_runtime.dll")
+        }
+    }
+}
+
+tasks.named("jar") {
+    // Loom runClient consumes the classes and processed resources directly.
+    // Distribution jars omit both the dev classes and their Fabric hooks.
+    exclude("renderer/client/bench/**", "renderer/mixin/MinecraftBenchMixin*.class",
+            "renderer/mixin/WorldOpenFlowsBenchMixin*.class")
+    filesMatching("renderer/load-classes.txt") {
+        filter { String line -> line.startsWith("renderer.client.bench.") ? null : line }
+    }
+    filesMatching("client.mixins.json") {
+        filter { String line -> line.contains('"MinecraftBenchMixin"') || line.contains('"WorldOpenFlowsBenchMixin"') ? null : line }
+    }
+    filesMatching("fabric.mod.json") {
+        filter { String line ->
+            if (line.contains('"renderer.client.bench.DevelopmentClient"')) return null
+            return line.replace('"renderer.client.RendererClient",', '"renderer.client.RendererClient"')
+        }
+    }
+    archiveFileName.set("renderer-client-${project.version}-fabric-${rootProject.minecraft_version}-windows.jar")
+    // The licences go with every copy: ours, and the notices of what the
+    // native DLL is built from (vendored MIT and Apache-2.0 code).
+    from(rootProject.file("LICENSE"))
+    from(rootProject.file("THIRD_PARTY_NOTICES.md"))
+    from(rootProject.file("LICENSES")) {
+        into("LICENSES")
+    }
+}
+
+tasks.register("materialSidecarStatusTest", JavaExec) {
+    dependsOn tasks.named("testClasses")
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass.set("renderer.client.status.MaterialSidecarStatusJsonTestMain")
+}
+
+tasks.register("renderFrameExportStatusTest", JavaExec) {
+    dependsOn tasks.named("testClasses")
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass.set("renderer.client.status.RenderFrameExportStatusTestMain")
+}
+
+tasks.register("customEntityModelTest", JavaExec) {
+    dependsOn tasks.named("testClasses")
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass.set("renderer.client.cem.CemModelsTestMain")
+}
+
+tasks.register("minecraftFrameFactsExportTest", JavaExec) {
+    dependsOn tasks.named("testClasses")
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass.set("renderer.client.frame.MinecraftFrameFactsExportTestMain")
+}
+
+tasks.register("nativeHostGraphicsBackendPolicyTest", JavaExec) {
+    dependsOn tasks.named("testClasses")
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass.set("renderer.client.presentation.NativeHostGraphicsBackendPolicyTestMain")
+    doFirst {
+        File testWorkDir = rootProject.file("results/java-tests/native-host-graphics-backend-policy")
+        testWorkDir.mkdirs()
+        workingDir(testWorkDir)
+    }
+}
+
+tasks.named("test") {
+    failOnNoDiscoveredTests = false
+}
+
+tasks.named("check") {
+    dependsOn tasks.named("faceUvReferenceTest")
+    dependsOn tasks.named("modelApplicationReferenceTest")
+    dependsOn tasks.named("fluidStateReferenceTest")
+    dependsOn tasks.named("textureMaterialReferenceTest")
+    dependsOn tasks.named("textureAlphaReferenceTest")
+    dependsOn tasks.named("blockStateRegistryExportTest")
+    dependsOn tasks.named("materialSidecarStatusTest")
+    dependsOn tasks.named("renderFrameExportStatusTest")
+    dependsOn tasks.named("minecraftFrameFactsExportTest")
+    dependsOn tasks.named("customEntityModelTest")
+    dependsOn tasks.named("nativeHostGraphicsBackendPolicyTest")
+}
+
+tasks.register("blockStateRegistryExportTest", JavaExec) {
+    dependsOn tasks.named("testClasses")
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass.set("renderer.host.BlockStateRegistryExportTestMain")
+}
+
+tasks.register("faceUvReferenceTest", JavaExec) {
+    dependsOn tasks.named("testClasses")
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass.set("renderer.host.FaceUvReferenceTestMain")
+    systemProperty "radser2.faceUvReference", rootProject.file("native/src/tests/fixtures/minecraft-face-uv.bin").absolutePath
+    if (project.hasProperty("writeFaceUvReference")) args "--write"
+}
+
+tasks.register("modelApplicationReferenceTest", JavaExec) {
+    dependsOn tasks.named("testClasses")
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass.set("renderer.host.ModelApplicationReferenceTestMain")
+    systemProperty "radser2.modelApplicationReference", rootProject.file("native/src/tests/fixtures/minecraft-model-application.bin").absolutePath
+    if (project.hasProperty("writeModelApplicationReference")) args "--write"
+}
+
+tasks.register("fluidStateReferenceTest", JavaExec) {
+    dependsOn tasks.named("testClasses")
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass.set("renderer.host.FluidStateReferenceTestMain")
+    systemProperty "radser2.fluidReference", rootProject.file("native/src/tests/fixtures/minecraft-fluid.bin").absolutePath
+    if (project.hasProperty("writeFluidReference")) args "--write"
+    doFirst {
+        File testWorkDir = rootProject.file("results/java-tests/fluid-state-reference")
+        testWorkDir.mkdirs()
+        workingDir(testWorkDir)
+    }
+}
+
+tasks.register("textureMaterialReferenceTest", JavaExec) {
+    dependsOn tasks.named("testClasses")
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass.set("renderer.host.TextureMaterialReferenceTestMain")
+    doFirst {
+        File testWorkDir = rootProject.file("results/java-tests/texture-material-reference")
+        testWorkDir.mkdirs()
+        workingDir(testWorkDir)
+    }
+}
+
+tasks.register("textureAlphaReferenceTest", JavaExec) {
+    dependsOn tasks.named("testClasses")
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass.set("renderer.host.TextureAlphaReferenceTestMain")
+    systemProperty "radser2.alphaReference", rootProject.file("native/src/tests/fixtures/alpha-coverage-256.png").absolutePath
+    doFirst {
+        classpath += configurations.getByName("minecraftNatives")
+        File testWorkDir = rootProject.file("results/java-tests/texture-alpha-reference")
+        testWorkDir.mkdirs()
+        workingDir(testWorkDir)
+    }
+}

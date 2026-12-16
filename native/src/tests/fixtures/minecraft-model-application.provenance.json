@@ -1,0 +1,10 @@
+{
+  "schema": "radser2.offlineEngineModelApplicationReference.v1",
+  "minecraft": "26.4",
+  "dataVersion": 5136,
+  "generator": "mod/src/test/java/renderer/host/ModelApplicationReferenceTestMain.java",
+  "source": "pinned Minecraft FaceBakery and Variant.SimpleModelState over 3 shapes, 6 faces, 3 UV modes, 4 UV rotations, 64 rotations and UV lock; product code never loads fixture",
+  "count": 27648,
+  "bytes": 4534284,
+  "sha256": "9a978deabfd614d64a52e2656078f4c42acb6309beb22348579e9fa38c9e6fd4"
+}

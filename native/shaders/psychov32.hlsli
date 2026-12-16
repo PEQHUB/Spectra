@@ -1,0 +1,88 @@
+// PsychoV32, psychov-research's experimental fork of ShortFuse's test31
+// (third_party/psychov31/tonemap/psychov/test32*.hlsl, psychov-research
+// psychov32/README.md), beside PsychoV31 in one shader. test32.hlsl includes
+// test29.hlsl and test31.hlsl, which define 35 functions and constants that
+// customtest31.hlsli's own copies define too; the fork's copies take a v32_
+// prefix here, so both versions compile together, and test30.hlsl, which both
+// share, is included once.
+
+#ifndef PSYCHOV32_HLSLI
+#define PSYCHOV32_HLSLI
+
+#include "tonemap/psychov/customtest31.hlsli"
+
+#define PSYCHO29_BT2020_TO_LMS_MAT v32_PSYCHO29_BT2020_TO_LMS_MAT
+#define PSYCHO29_BT709_TO_LMS_MAT v32_PSYCHO29_BT709_TO_LMS_MAT
+#define PSYCHO29_DYNAMIC_Q_REFINE_STEPS v32_PSYCHO29_DYNAMIC_Q_REFINE_STEPS
+#define PSYCHO29_EPSILON v32_PSYCHO29_EPSILON
+#define PSYCHO29_EPSILON2 v32_PSYCHO29_EPSILON2
+#define PSYCHO29_INFINITY_SUPPORT_Q v32_PSYCHO29_INFINITY_SUPPORT_Q
+#define PSYCHO29_LARGE_SUPPORT v32_PSYCHO29_LARGE_SUPPORT
+#define PSYCHO29_LMS_TO_BT2020_MAT v32_PSYCHO29_LMS_TO_BT2020_MAT
+#define PSYCHO29_LMS_TO_BT709_MAT v32_PSYCHO29_LMS_TO_BT709_MAT
+#define PSYCHO29_MAX_SUPPORT_Q v32_PSYCHO29_MAX_SUPPORT_Q
+#define PSYCHO29_MIN_SUPPORT_Q v32_PSYCHO29_MIN_SUPPORT_Q
+#define PSYCHO29_NEUTWO_SUPPORT_REFINE_STEPS v32_PSYCHO29_NEUTWO_SUPPORT_REFINE_STEPS
+#define PSYCHO29_NEUTWO_SUPPORT_SCAN_STEPS v32_PSYCHO29_NEUTWO_SUPPORT_SCAN_STEPS
+#define psycho29_EvaluateYfCandidate v32_psycho29_EvaluateYfCandidate
+#define psycho29_FaceSupportRatio v32_psycho29_FaceSupportRatio
+#define psycho29_LMSFromNormalizedPsychoCoord v32_psycho29_LMSFromNormalizedPsychoCoord
+#define psycho29_LMSFromOrthonormalConeCoord v32_psycho29_LMSFromOrthonormalConeCoord
+#define psycho29_LqNorm v32_psycho29_LqNorm
+#define psycho29_LqSupportRadius v32_psycho29_LqSupportRadius
+#define psycho29_LqSupportScales v32_psycho29_LqSupportScales
+#define psycho29_LqYfCeilingSolve v32_psycho29_LqYfCeilingSolve
+#define psycho29_NeutwoSupportScales v32_psycho29_NeutwoSupportScales
+#define psycho29_OrthonormalConeCoordFromLMS v32_psycho29_OrthonormalConeCoordFromLMS
+#define psycho29_OrthonormalYfCoefficients v32_psycho29_OrthonormalYfCoefficients
+#define psycho29_PerHueSupportQ v32_psycho29_PerHueSupportQ
+#define psycho29_TargetARCoefficients v32_psycho29_TargetARCoefficients
+#define psycho29_YfFromLMS v32_psycho29_YfFromLMS
+#define psycho31_FixedYfL4TargetEndpoint v32_psycho31_FixedYfL4TargetEndpoint
+#define psycho31_JointL4TargetEndpoint v32_psycho31_JointL4TargetEndpoint
+#define psycho31_LMSFromTest30Coord v32_psycho31_LMSFromTest30Coord
+#define psycho31_ResponseInputQ v32_psycho31_ResponseInputQ
+#define psycho31_SourceCoordinateCage v32_psycho31_SourceCoordinateCage
+#define psycho31_Test30CoordFromDTA v32_psycho31_Test30CoordFromDTA
+#define psycho31_YfFromTest30Coord v32_psycho31_YfFromTest30Coord
+#define psychotm_test31 v32_psychotm_test31
+
+#include "tonemap/psychov/test32.hlsl"
+
+#undef PSYCHO29_BT2020_TO_LMS_MAT
+#undef PSYCHO29_BT709_TO_LMS_MAT
+#undef PSYCHO29_DYNAMIC_Q_REFINE_STEPS
+#undef PSYCHO29_EPSILON
+#undef PSYCHO29_EPSILON2
+#undef PSYCHO29_INFINITY_SUPPORT_Q
+#undef PSYCHO29_LARGE_SUPPORT
+#undef PSYCHO29_LMS_TO_BT2020_MAT
+#undef PSYCHO29_LMS_TO_BT709_MAT
+#undef PSYCHO29_MAX_SUPPORT_Q
+#undef PSYCHO29_MIN_SUPPORT_Q
+#undef PSYCHO29_NEUTWO_SUPPORT_REFINE_STEPS
+#undef PSYCHO29_NEUTWO_SUPPORT_SCAN_STEPS
+#undef psycho29_EvaluateYfCandidate
+#undef psycho29_FaceSupportRatio
+#undef psycho29_LMSFromNormalizedPsychoCoord
+#undef psycho29_LMSFromOrthonormalConeCoord
+#undef psycho29_LqNorm
+#undef psycho29_LqSupportRadius
+#undef psycho29_LqSupportScales
+#undef psycho29_LqYfCeilingSolve
+#undef psycho29_NeutwoSupportScales
+#undef psycho29_OrthonormalConeCoordFromLMS
+#undef psycho29_OrthonormalYfCoefficients
+#undef psycho29_PerHueSupportQ
+#undef psycho29_TargetARCoefficients
+#undef psycho29_YfFromLMS
+#undef psycho31_FixedYfL4TargetEndpoint
+#undef psycho31_JointL4TargetEndpoint
+#undef psycho31_LMSFromTest30Coord
+#undef psycho31_ResponseInputQ
+#undef psycho31_SourceCoordinateCage
+#undef psycho31_Test30CoordFromDTA
+#undef psycho31_YfFromTest30Coord
+#undef psychotm_test31
+
+#endif

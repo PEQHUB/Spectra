@@ -1,0 +1,14 @@
+* text=auto eol=lf
+
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+*.jar binary
+*.dll binary
+*.lib binary
+*.pdb binary
+*.cubin binary
+*.ilk binary
+*.VC.db binary
+native/third_party/psychov31/** -text

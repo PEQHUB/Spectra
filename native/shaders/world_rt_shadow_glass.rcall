@@ -1,0 +1,127 @@
+#version 460
+#extension GL_EXT_ray_tracing : require
+#extension GL_EXT_ray_query : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+// A shadow segment (world_rt_shadow_glass.glsl), traced by its own ray
+// query; where it met glass and nothing stopped it, traced again from its
+// start with every glass face it crosses evaluated: its normal there, the pack's normal map on it, and on
+// a rough pane a facet drawn from its visible GGX normals with the same law
+// as the path's glass events (sampledGlassEvents, world_rt_integrator.glsl).
+// Each candidate's seed comes only from its ray and immutable hit facts, so
+// traversal order and coincident or nearby faces cannot share a sample
+// stream.
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT topLevelAS;
+
+#include "world_rt_surface.glsl"
+// The hit stages' push constants and records.
+#include "world_rt_hit_data.glsl"
+#include "world_rt_camera_history.glsl"
+#include "world_rt_emission.glsl"
+// A callable, like a raygen that reads hits itself, has none of a hit
+// shader's built-ins (world_rt_material.glsl).
+#define WORLD_RT_INLINE_HITS 1
+#include "world_rt_material.glsl"
+#include "world_rt_dielectric.glsl"
+#include "world_rt_microfacet.glsl"
+#include "world_rt_shadow_glass.glsl"
+#include "world_rt_shadow_payload.glsl"
+
+WorldRtShadowPayload shadowPayload;
+
+#define WORLD_RT_SHADOW_GLASS 1
+#include "world_rt_common.glsl"
+
+layout(location = 1) callableDataInEXT ShadowSegmentCall segment;
+
+// One ordinal per query, never per candidate: independent shadow rays in
+// one pixel and frame get independent latent rough-glass facets. All
+// coordinate bits are mixed before they combine, so large coordinates and
+// nearly parallel rays keep their distinguishing low bits. Per-frame
+// randomness follows the path sampler (RR section 3.5).
+uint shadowRaySeed(vec3 origin, vec3 direction, uint ordinal) {
+    uint seed = hashSeed(gl_LaunchIDEXT.x);
+    seed = hashSeed(seed ^ hashSeed(gl_LaunchIDEXT.y));
+    seed = hashSeed(seed ^ hashSeed(uint(max(cameraHistory.presentTiming.y, 0.0))));
+    seed = hashSeed(seed ^ hashSeed(ordinal));
+    const uvec3 originBits = floatBitsToUint(origin);
+    const uvec3 directionBits = floatBitsToUint(direction);
+    seed = hashSeed(seed ^ hashSeed(originBits.x));
+    seed = hashSeed(seed ^ hashSeed(originBits.y));
+    seed = hashSeed(seed ^ hashSeed(originBits.z));
+    seed = hashSeed(seed ^ hashSeed(directionBits.x));
+    seed = hashSeed(seed ^ hashSeed(directionBits.y));
+    return hashSeed(seed ^ hashSeed(directionBits.z));
+}
+
+// The glass face the ray crosses at the triangle `primitive` of the
+// instance whose custom index is row, met at t and barycentrics: the cosine
+// between its normal there and the reversed ray, and the pane's refractive
+// index.
+void shadowGlassFace(int row, int primitive, vec2 barycentrics, float t, vec3 origin, vec3 direction,
+        mat3 worldToObject, mat3 objectToWorld, uint rayOrdinal, out float cosine, out float ior) {
+    cosine = 1.0;
+    ior = 1.5;
+    const int quadIndex = primitive / 2;
+    const int primitiveInQuad = primitive & 1;
+    if (!loadHitEntry(row) || quadIndex >= hitEntry.quadCount) {
+        return;
+    }
+    const GpuPackedMaterial material = hitMaterial(quadIndex);
+    const vec2 uv = hitUv(quadIndex, primitiveInQuad, barycentrics);
+    // The pane's specular map at level 0, as its texel.
+    const HitTexels texels = hitTexturesInStore()
+        ? storeHitTexels(material, uv, vec2(0.0), vec2(0.0))
+        : poolHitTexels(material, uv);
+    ior = dielectricIor(glassSpecularF0(texels));
+    vec3 objectNormal;
+    if (!hitTriangleNormal(primitive, objectNormal)) {
+        const int quadDirection = materialQuadDirection(material);
+        objectNormal = normalFromDirectionCode(quadDirection > 0 ? quadDirection : materialSourceFace(material));
+    }
+    vec3 faceNormal = normalize(objectNormal * worldToObject);
+    if (dot(faceNormal, -direction) < 0.0) {
+        faceNormal = -faceNormal;
+    }
+    vec3 uAxis = vec3(0.0);
+    vec3 vAxis = vec3(0.0);
+    const bool haveAxes = texels.hasNormal
+        && hitTextureAxes(primitive, quadIndex, primitiveInQuad, objectToWorld, uAxis, vAxis);
+    vec3 normal = applyPbrNormal(faceNormal, haveAxes, uAxis, vAxis, texels);
+    if (dot(normal, -direction) < 0.0) {
+        normal = -normal;
+    }
+    const float alpha = texels.hasSpecular && (kMaterialFeatures & kMaterialSpecularMaps) != 0u
+        ? pbrRoughness(texels) : 0.0;
+    if (!pbrEffectivelySmooth(alpha)) {
+        uint seed = hashSeed(shadowRaySeed(origin, direction, rayOrdinal) ^ hashSeed(uint(row)));
+        seed = hashSeed(seed ^ hashSeed(uint(primitive)));
+        seed = hashSeed(seed ^ hashSeed(floatBitsToUint(t)));
+        seed = hashSeed(seed ^ hashSeed(floatBitsToUint(barycentrics.x)));
+        seed = hashSeed(seed ^ hashSeed(floatBitsToUint(barycentrics.y)));
+        const float radiusSample = nextRandom(seed);
+        const float angleSample = nextRandom(seed);
+        normal = sampleGgxVisibleNormal(normal, -direction, alpha, vec2(radiusSample, angleSample));
+    }
+    cosine = dot(normal, -direction);
+}
+
+#include "world_rt_shadow_hits.glsl"
+
+void main() {
+    // The segment without its glass, then with it where it met glass: in a
+    // loop, so that each mode's traversal is one copy.
+    [[dont_unroll]] for (int pass = 0; pass < 2; ++pass) {
+        if (segment.mode == kShadowSegmentWaterExit) {
+            segment.exit = shadowSegmentWaterExit(segment.origin, segment.direction, segment.maximumDistance,
+                segment.rayOrdinal, pass != 0);
+        } else {
+            segment.transmittance = shadowSegmentTransmittance(segment.origin, segment.direction,
+                segment.maximumDistance, segment.inWater != 0, segment.extinction, segment.rayOrdinal, pass != 0);
+            segment.exit = shadowPayload.farthestWater;
+        }
+        if (!shadowPayload.glass) break;
+    }
+}
